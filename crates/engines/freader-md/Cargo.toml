@@ -1,0 +1,15 @@
+[package]
+name = "freader-md"
+description = "fuly-reader Markdown 解析与自研排版渲染引擎。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+freader-core.workspace = true
+
+[lints]
+workspace = true

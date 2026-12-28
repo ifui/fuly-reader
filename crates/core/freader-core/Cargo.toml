@@ -1,0 +1,12 @@
+[package]
+name = "freader-core"
+description = "fuly-reader 文档引擎抽象、渲染管线与共享数据模型。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true

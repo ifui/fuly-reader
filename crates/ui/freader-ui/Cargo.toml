@@ -1,0 +1,18 @@
+[package]
+name = "freader-ui"
+description = "fuly-reader 基于 FUI 的阅读器界面与视图模型。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+freader-core.workspace = true
+freader-md.workspace = true
+freader-text.workspace = true
+fui.workspace = true
+
+[lints]
+workspace = true

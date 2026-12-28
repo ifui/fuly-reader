@@ -1,0 +1,10 @@
+# 文本统一为 LF，与 .editorconfig 及三平台 CI 保持一致。
+* text=auto eol=lf
+
+# 二进制资源禁止换行转换。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.pdf binary
+*.ofd binary

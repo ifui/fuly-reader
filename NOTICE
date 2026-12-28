@@ -1,0 +1,11 @@
+FULY-READER
+Copyright 2026 fuly-reader contributors
+
+fuly-reader 以 Apache License, Version 2.0 授权，完整许可文本见 LICENSE。
+
+本项目通过 path 依赖使用 FUI 作为界面框架。FUI 的版权归 FUI contributors
+所有，同样以 Apache License, Version 2.0 授权；发布二进制或源码包时，请一并
+保留 FUI 的 LICENSE、NOTICE 及其中包含的上游 CPUI 声明。FUI 的声明见
+../fui/NOTICE，许可文本见 ../fui/LICENSE。
+
+第三方依赖的版权与许可声明将在打包阶段统一汇总，并随分发产物提供。
