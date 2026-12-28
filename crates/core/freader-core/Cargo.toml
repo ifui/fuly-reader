@@ -8,5 +8,14 @@ publish.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[dependencies]
+bitflags.workspace = true
+thiserror.workspace = true
+
+[features]
+default = []
+# 演示与契约测试引擎，不进入发布构建；T1 提供轻量 mock，T4 加入压测演示引擎。
+demo = []
+
 [lints]
 workspace = true
