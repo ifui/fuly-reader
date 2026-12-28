@@ -252,3 +252,42 @@ fn demo_factory_pipeline_returns_the_same_synthetic_tile() {
         .expect("有效请求应产生位图");
     assert_eq!(reused, rendered);
 }
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+#[test]
+fn demo_tile_pixels_match_pre_optimization_golden() {
+    let engine = opened();
+    // 覆盖整页、文字区域边缘、不同缩放与非对齐小矩形；期望值由优化前的实现录得。
+    let cases = [
+        (0, 100, 0, 0, 960, 540, 0x75e8_ed70_3a90_7806),
+        (0, 100, 0, 0, 240, 80, 0x8dba_eb88_9d37_8f32),
+        (0, 100, 0, 0, 160, 32, 0x7bdf_b24f_2560_b8e9),
+        (12, 100, 40, 40, 120, 40, 0x4855_d558_59da_f894),
+        (99, 100, 3800, 2100, 40, 60, 0x4ac6_8cbc_4827_76a5),
+        (7, 150, 5200, 1800, 200, 120, 0x29c7_2808_e28b_a591),
+        (
+            99,
+            400,
+            15360 - 960,
+            8640 - 540,
+            960,
+            540,
+            0x92e3_b000_5b04_984d,
+        ),
+        (42, 25, 0, 0, 240, 135, 0xff53_4e72_6a0b_229e),
+        (58, 75, 2757, 1549, 123, 71, 0x271d_5b27_3a81_7d8a),
+    ];
+    for (page, zoom, x, y, w, h, expected) in cases {
+        let bitmap = engine.render_tile(&tile(page, zoom, x, y, w, h)).expect("金样矩形应可渲染");
+        assert_eq!(
+            fnv1a(&bitmap.pixels),
+            expected,
+            "page={page} zoom={zoom} rect=({x},{y},{w},{h}) 的像素内容发生变化"
+        );
+    }
+}

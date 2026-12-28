@@ -247,14 +247,24 @@ fn render_demo_tile(req: &TileRequest, reusable: Option<OwnedBitmap>) -> Option<
     let max_x = width.saturating_sub(1).max(1);
     let max_y = height.saturating_sub(1).max(1);
     let pixels = &mut bitmap.pixels[..required];
+    // 横向渐变只取决于 x；预计算一行可避免在逐像素循环里反复做整数除法。
+    let horizontal_gradient: Vec<u8> =
+        (rect.x..right).map(|x| (x.saturating_mul(255) / max_x) as u8).collect();
+    let text_x_end = text_x.saturating_add(digit_count as u32 * 6 * text_scale);
+    let text_y_end = text_y.saturating_add(7 * text_scale);
 
     for local_y in 0..rect.h {
         let y = rect.y + local_y;
         let row = local_y as usize * row_bytes;
         let vertical = y.saturating_mul(255) / max_y;
+        let digit_row = if y >= text_y && y < text_y_end {
+            Some((y - text_y) / text_scale)
+        } else {
+            None
+        };
         for local_x in 0..rect.w {
             let x = rect.x + local_x;
-            let horizontal = x.saturating_mul(255) / max_x;
+            let horizontal = horizontal_gradient[local_x as usize];
             let mut state = page.wrapping_mul(0x9E37_79B1)
                 ^ x.wrapping_mul(0x85EB_CA6B)
                 ^ y.wrapping_mul(0xC2B2_AE35)
@@ -265,7 +275,7 @@ fn render_demo_tile(req: &TileRequest, reusable: Option<OwnedBitmap>) -> Option<
                 state ^= state << 5;
             }
 
-            let mut red = horizontal as u8;
+            let mut red = horizontal;
             let mut green = vertical as u8;
             let mut blue = (page.wrapping_mul(29) as u8).wrapping_add(32);
             if (x / 64 + y / 64).is_multiple_of(2) {
@@ -274,12 +284,14 @@ fn render_demo_tile(req: &TileRequest, reusable: Option<OwnedBitmap>) -> Option<
             let noise = (state >> 27) as u8;
             blue = blue.wrapping_add(noise);
 
-            if x >= text_x && y >= text_y {
+            if let Some(digit_y) = digit_row
+                && x >= text_x
+                && x < text_x_end
+            {
                 let digit_x = (x - text_x) / text_scale;
-                let digit_y = (y - text_y) / text_scale;
                 let index = (digit_x / 6) as usize;
                 let column = digit_x % 6;
-                if digit_y < 7 && column < 5 && index < digit_count {
+                if column < 5 {
                     let glyph = DIGIT_FONT[usize::from(digits[index])][digit_y as usize];
                     if glyph & (1 << (4 - column)) != 0 {
                         red = 24;
