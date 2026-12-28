@@ -142,6 +142,148 @@ impl DocEngine for BlockingEngine {
     }
 }
 
+struct LargePageEngine;
+
+impl DocEngine for LargePageEngine {
+    fn kind(&self) -> EngineKind {
+        EngineKind::Pdf
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::RENDER_BITMAP
+    }
+
+    fn open(
+        &mut self,
+        _source: &DocSource,
+        _opts: &OpenOpts,
+        progress: &mut dyn FnMut(f32),
+    ) -> Result<DocInfo, DocError> {
+        progress(1.0);
+        Ok(DocInfo {
+            title: "大页测试".to_owned(),
+            page_count: 1,
+            size_bytes: 0,
+            encoding: None,
+        })
+    }
+
+    fn page_count(&self) -> usize {
+        1
+    }
+
+    fn page_size(&self, page: PageId, _zoom: ZoomLevel) -> PageSize {
+        if page.0 == 0 {
+            PageSize {
+                width: 3000,
+                height: 3000,
+            }
+        } else {
+            PageSize::ZERO
+        }
+    }
+
+    fn render_tile(&self, request: &TileRequest) -> Option<OwnedBitmap> {
+        let pixels = usize::try_from(request.rect.w)
+            .ok()?
+            .checked_mul(usize::try_from(request.rect.h).ok()?)?
+            .checked_mul(4)?;
+        OwnedBitmap::from_rgba(request.rect.w, request.rect.h, vec![60; pixels])
+    }
+
+    fn text_chunk(&self, _page: PageId, _range: Range<usize>) -> Result<Vec<Line>, DocError> {
+        Err(DocError::Unsupported("只读位图引擎".to_owned()))
+    }
+
+    fn search(
+        &self,
+        _query: &str,
+        _opts: &SearchOpts,
+        _sink: &mut dyn FnMut(SearchHit),
+    ) -> Result<(), DocError> {
+        Err(DocError::Unsupported("只读位图引擎".to_owned()))
+    }
+
+    fn outline(&self) -> &[OutlineNode] {
+        &[]
+    }
+}
+
+fn viewer_state(harness: &Harness<ReaderApp>) -> &Viewer {
+    let ReaderState::Ready(viewer) = &harness.app.state else {
+        panic!("阅读器不应进入错误状态");
+    };
+    viewer
+}
+
+/// 等到当前可见 tile 全部就绪，并确认离屏 tile 的 UI 位图已经释放。
+fn settle_visible(harness: &mut Harness<ReaderApp>) -> Vec<usize> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut quiet_frames = 0;
+    loop {
+        harness.advance(Duration::from_millis(16));
+        let viewer = viewer_state(harness);
+        assert!(viewer.error.is_none(), "渲染不应失败：{:?}", viewer.error);
+        let ready = viewer.pending == 0
+            && !viewer.awaiting_layout
+            && viewer.tiles.iter().all(|tile| !tile.needed || tile.bitmap.is_some());
+        if ready {
+            quiet_frames += 1;
+            if quiet_frames == 3 {
+                break;
+            }
+        } else {
+            quiet_frames = 0;
+        }
+        assert!(Instant::now() < deadline, "等待可见 tile 渲染结果超时");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let viewer = viewer_state(harness);
+    assert_eq!(viewer.pending, 0);
+    let visible = viewer
+        .tiles
+        .iter()
+        .enumerate()
+        .filter_map(|(index, tile)| tile.needed.then_some(index))
+        .collect::<Vec<_>>();
+    let loaded = viewer
+        .tiles
+        .iter()
+        .enumerate()
+        .filter_map(|(index, tile)| tile.bitmap.is_some().then_some(index))
+        .collect::<Vec<_>>();
+    assert_eq!(loaded, visible, "只应为当前可见 tile 保留 UI 位图");
+    visible
+}
+
+#[test]
+fn large_page_requests_visible_tiles_then_releases_offscreen_bitmaps() {
+    let app = ReaderApp::load(Box::new(LargePageEngine), Path::new("large.pdf"));
+    let mut harness = Harness::with(Setup::new().size(1000, 700), app);
+    let top = settle_visible(&mut harness);
+    let total_tiles = viewer_state(&harness).tiles.len();
+    assert!(total_tiles > top.len(), "大页应分成多屏 tile");
+    assert_eq!(total_tiles, 36);
+    assert!(!top.is_empty());
+
+    harness.scroll_at((500.0, 400.0), 0.0, 1.0e9);
+    let bottom = settle_visible(&mut harness);
+    assert_ne!(top, bottom, "滚动后可见 tile 应改变");
+    for &index in &top {
+        let tile = &viewer_state(&harness).tiles[index];
+        if !tile.needed {
+            assert!(
+                tile.bitmap.is_none(),
+                "离开视口的 tile {index} 仍保留 UI 位图"
+            );
+        }
+    }
+    assert!(
+        top.iter().any(|index| !bottom.contains(index)),
+        "滚动后应释放顶部 tile"
+    );
+}
+
 #[test]
 fn blocked_render_keeps_ui_responsive_and_stale_page_is_discarded() {
     let gate = Arc::new(Gate::default());

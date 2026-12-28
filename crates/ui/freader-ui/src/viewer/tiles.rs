@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use freader_core::engine::{DocEngine, DocError, OwnedBitmap, PageSize, TileRect, TileRequest};
 use freader_core::pipeline::{TileWorker, TileWorkerFactory};
-use fui::Bitmap;
+use fui::{Bitmap, Rect};
 
 /// 单个 tile 的最大边长。M0 的 T4 管线按 256–512 像素 tile 验证。
 pub(super) const TILE_EDGE: u32 = 512;
+/// 视口外预留一个 tile 的预取边距，减少小幅滚动时的等待。
+pub(super) const TILE_PREFETCH_MARGIN: f32 = TILE_EDGE as f32;
 
 /// 把一页切成互不重叠、完整覆盖页面的行优先 tile。
 pub(super) fn plan_tiles(page: PageSize) -> Vec<TileRect> {
@@ -32,6 +34,30 @@ pub(super) fn plan_tiles(page: PageSize) -> Vec<TileRect> {
 /// 一页的 tile 列数；零尺寸页返回 0。
 pub(super) fn tile_columns(page: PageSize) -> usize {
     page.width.div_ceil(TILE_EDGE) as usize
+}
+
+/// 判断 tile 是否与带预取边距的可见内容区域相交。
+///
+/// 坐标均为滚动内容坐标；与视口只接触边界不算可见。
+pub(super) fn tile_in_view(
+    tile: TileRect,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> bool {
+    if !(viewport_width > 0.0 && viewport_height > 0.0) {
+        return false;
+    }
+    let view = Rect::new(
+        scroll_x - TILE_PREFETCH_MARGIN,
+        scroll_y - TILE_PREFETCH_MARGIN,
+        viewport_width + 2.0 * TILE_PREFETCH_MARGIN,
+        viewport_height + 2.0 * TILE_PREFETCH_MARGIN,
+    );
+    let bounds = Rect::new(tile.x as f32, tile.y as f32, tile.w as f32, tile.h as f32);
+    let overlap = bounds.intersect(view);
+    overlap.w > 0.0 && overlap.h > 0.0
 }
 
 /// 把共享的只读文档引擎适配为每个 T4 worker 的 [`TileWorker`]。
@@ -177,5 +203,29 @@ mod tests {
             pixels: vec![0; 16].into_boxed_slice(),
         };
         assert!(to_fui_bitmap(invalid).is_none());
+    }
+
+    #[test]
+    fn tile_visibility_includes_overscan_and_excludes_touching_edges() {
+        let tile = TileRect {
+            x: 0,
+            y: 0,
+            w: 512,
+            h: 512,
+        };
+        assert!(tile_in_view(tile, 0.0, 0.0, 100.0, 100.0));
+        assert!(tile_in_view(tile, 1023.0, 0.0, 100.0, 100.0));
+        assert!(!tile_in_view(tile, 1024.0, 0.0, 100.0, 100.0));
+        assert!(!tile_in_view(tile, 0.0, 1024.0, 100.0, 100.0));
+        assert!(!tile_in_view(tile, 0.0, 0.0, 0.0, 100.0));
+        assert!(!tile_in_view(tile, 0.0, 0.0, 100.0, 0.0));
+        let far = TileRect {
+            x: 1024,
+            y: 1024,
+            w: 512,
+            h: 512,
+        };
+        assert!(tile_in_view(far, 0.0, 0.0, 513.0, 513.0));
+        assert!(!tile_in_view(far, 0.0, 0.0, 512.0, 513.0));
     }
 }

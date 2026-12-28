@@ -16,7 +16,7 @@ use fui::{App, Bitmap, Key, Options, Scrollbar, Ui};
 mod tests;
 mod tiles;
 
-use tiles::{SharedEngineWorkerFactory, plan_tiles, tile_columns, to_fui_bitmap};
+use tiles::{SharedEngineWorkerFactory, plan_tiles, tile_columns, tile_in_view, to_fui_bitmap};
 
 const ZOOM_STEP: u16 = 25;
 const MIN_ZOOM: u16 = 25;
@@ -48,12 +48,16 @@ struct Viewer {
     tiles: Vec<TileView>,
     pending: usize,
     epoch: u64,
+    awaiting_layout: bool,
+    reset_scroll: bool,
     error: Option<String>,
 }
 
 struct TileView {
     request: TileRequest,
     bitmap: Option<Bitmap>,
+    needed: bool,
+    inflight: bool,
 }
 
 impl ReaderApp {
@@ -89,6 +93,8 @@ impl ReaderApp {
                     tiles: Vec::new(),
                     pending: 0,
                     epoch: 0,
+                    awaiting_layout: false,
+                    reset_scroll: false,
                     error: None,
                 };
                 if viewer.info.page_count == 0 {
@@ -136,6 +142,8 @@ impl Viewer {
         self.page_pixels = PageSize::ZERO;
         self.tiles.clear();
         self.pending = 0;
+        self.awaiting_layout = false;
+        self.reset_scroll = false;
         self.error = None;
         let Some(epoch) = self.epoch.checked_add(1) else {
             self.error = Some("页面视图代数已耗尽，无法继续渲染。".to_owned());
@@ -161,18 +169,92 @@ impl Viewer {
                     epoch,
                 },
                 bitmap: None,
+                needed: false,
+                inflight: false,
             })
             .collect();
+        self.awaiting_layout = !self.tiles.is_empty();
+        self.reset_scroll = self.awaiting_layout;
+    }
+
+    fn poll_results(&mut self) {
+        while let Some(result) = self.pipeline.poll() {
+            let request = result.request;
+            if request.epoch != self.epoch {
+                continue;
+            }
+            let Some(index) = self.tiles.iter().position(|tile| tile.request == request) else {
+                continue;
+            };
+            if !self.tiles[index].inflight {
+                continue;
+            }
+            self.tiles[index].inflight = false;
+            let needed = self.tiles[index].needed;
+            self.pending = self.pending.saturating_sub(1);
+            match result.status {
+                TileRenderStatus::Ready(bitmap) => {
+                    if bitmap.width != request.rect.w || bitmap.height != request.rect.h {
+                        self.record_error("引擎返回的页面位图尺寸或布局不符合契约。");
+                    } else if needed {
+                        if let Some(bitmap) = to_fui_bitmap(bitmap) {
+                            self.tiles[index].bitmap = Some(bitmap);
+                        } else {
+                            self.record_error("引擎返回的页面位图尺寸或布局不符合契约。");
+                        }
+                    }
+                }
+                TileRenderStatus::Empty => {
+                    self.record_error("引擎未返回页面位图。");
+                }
+                TileRenderStatus::Failed(message) => self.record_error(message),
+            }
+        }
+    }
+
+    /// 只请求当前视口及预取边距内的 tile；离开视口的 UI 位图立即释放。
+    ///
+    /// 返回是否改变了需要重绘的状态（例如从缓存立即取到了新可见 tile）。
+    fn schedule_visible(
+        &mut self,
+        horizontal: fui::ScrollMetrics,
+        vertical: fui::ScrollMetrics,
+    ) -> bool {
+        let mut changed = false;
         let mut request_error = None;
         for index in 0..self.tiles.len() {
             let request = self.tiles[index].request;
+            let needed = tile_in_view(
+                request.rect,
+                horizontal.offset,
+                vertical.offset,
+                horizontal.viewport,
+                vertical.viewport,
+            );
+            if self.tiles[index].needed != needed {
+                self.tiles[index].needed = needed;
+                changed = true;
+            }
+            if !needed {
+                if self.tiles[index].bitmap.take().is_some() {
+                    changed = true;
+                }
+                continue;
+            }
+            if self.tiles[index].bitmap.is_some() || self.tiles[index].inflight {
+                continue;
+            }
             match self.pipeline.request(request, RenderPriority::Visible) {
-                RequestState::Queued | RequestState::AlreadyInFlight => self.pending += 1,
+                RequestState::Queued | RequestState::AlreadyInFlight => {
+                    self.tiles[index].inflight = true;
+                    self.pending += 1;
+                }
                 RequestState::Cached => {
                     let bitmap = self.pipeline.cached_tile(&request);
                     match bitmap.and_then(to_fui_bitmap) {
                         Some(bitmap) if bitmap.size() == (request.rect.w, request.rect.h) => {
                             self.tiles[index].bitmap = Some(bitmap);
+                            changed = true;
                         }
                         _ => {
                             request_error.get_or_insert_with(|| {
@@ -195,37 +277,10 @@ impl Viewer {
                 }
             }
         }
-        if request_error.is_some() {
-            self.error = request_error;
+        if let Some(error) = request_error {
+            self.record_error(error);
         }
-    }
-
-    fn poll_results(&mut self) {
-        while let Some(result) = self.pipeline.poll() {
-            let request = result.request;
-            if request.epoch != self.epoch {
-                continue;
-            }
-            let Some(index) = self.tiles.iter().position(|tile| tile.request == request) else {
-                continue;
-            };
-            self.pending = self.pending.saturating_sub(1);
-            match result.status {
-                TileRenderStatus::Ready(bitmap) => {
-                    if bitmap.width != request.rect.w || bitmap.height != request.rect.h {
-                        self.record_error("引擎返回的页面位图尺寸或布局不符合契约。");
-                    } else if let Some(bitmap) = to_fui_bitmap(bitmap) {
-                        self.tiles[index].bitmap = Some(bitmap);
-                    } else {
-                        self.record_error("引擎返回的页面位图尺寸或布局不符合契约。");
-                    }
-                }
-                TileRenderStatus::Empty => {
-                    self.record_error("引擎未返回页面位图。");
-                }
-                TileRenderStatus::Failed(message) => self.record_error(message),
-            }
-        }
+        changed
     }
 
     fn record_error(&mut self, message: impl Into<String>) {
@@ -317,6 +372,7 @@ fn ui_viewer(ui: &mut Ui<'_>, viewer: &mut Viewer, source_label: &str) {
     viewer.poll_results();
     viewer.handle_keys(ui);
 
+    let mut redraw = false;
     ui.column().w_fill().h_fill().p(16).gap(10).children(|ui| {
         ui.row().w_fill().gap(8).children(|ui| {
             if ui.button("上一页").disabled(viewer.page_index == 0).clicked() {
@@ -359,18 +415,21 @@ fn ui_viewer(ui: &mut Ui<'_>, viewer: &mut Viewer, source_label: &str) {
         if let Some(error) = &viewer.error {
             ui.text(format_args!("渲染失败：{error}"));
         }
-        let loading =
-            viewer.error.is_none() && viewer.tiles.iter().any(|tile| tile.bitmap.is_none());
+        let loading = viewer.error.is_none()
+            && (viewer.awaiting_layout
+                || viewer.tiles.iter().any(|tile| tile.needed && tile.bitmap.is_none()));
         if loading {
             ui.text("正在准备页面…");
         }
 
-        ui.scroll()
+        let reset_scroll = std::mem::take(&mut viewer.reset_scroll);
+        let (_, area) = ui
+            .scroll()
             .both_axes()
             .w_fill()
             .h_fill()
             .scrollbar(Scrollbar::Scroll)
-            .children(|ui| {
+            .children_with_response(|ui| {
                 let columns = tile_columns(viewer.page_pixels);
                 if columns == 0 {
                     return;
@@ -397,8 +456,22 @@ fn ui_viewer(ui: &mut Ui<'_>, viewer: &mut Viewer, source_label: &str) {
                     });
                 }
             });
+        if reset_scroll {
+            ui.set_scroll_offset(&area, 0.0);
+            ui.set_scroll_offset_x(&area, 0.0);
+            viewer.awaiting_layout = true;
+            redraw = true;
+        } else if let (Some(horizontal), Some(vertical)) =
+            (ui.scroll_metrics_x(&area), ui.scroll_metrics(&area))
+        {
+            viewer.awaiting_layout = false;
+            redraw = viewer.schedule_visible(horizontal, vertical);
+        } else {
+            viewer.awaiting_layout = true;
+            redraw = true;
+        }
     });
-    if viewer.pending > 0 {
+    if viewer.pending > 0 || redraw {
         ui.request_repaint_after(RENDER_POLL_INTERVAL);
     }
 }
