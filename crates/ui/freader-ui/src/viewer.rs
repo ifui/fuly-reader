@@ -13,6 +13,8 @@ use freader_core::pipeline::{
 use fui::{App, Bitmap, Key, Options, Scrollbar, Ui};
 
 #[cfg(test)]
+mod bench;
+#[cfg(test)]
 mod tests;
 mod tiles;
 
