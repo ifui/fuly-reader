@@ -4,6 +4,7 @@ members = [
     "crates/core/freader-core",
     "crates/engines/freader-text",
     "crates/engines/freader-md",
+    "crates/engines/freader-pdf",
     "crates/ui/freader-ui",
     "crates/app/freader-app",
 ]
@@ -35,6 +36,7 @@ crossbeam-channel = "0.5"
 bitflags = "2"
 thiserror = "2"
 lru = "0.12"
+pdfium-render = "0.9.8"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

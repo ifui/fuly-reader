@@ -88,7 +88,8 @@ fn engine_kind_detection_and_labels_are_stable() {
         ("a.TXT", Some(EngineKind::Text)),
         ("b.md", Some(EngineKind::Markdown)),
         ("c.MARKDOWN", Some(EngineKind::Markdown)),
-        ("d.pdf", None),
+        ("d.pdf", Some(EngineKind::Pdf)),
+        ("E.PDF", Some(EngineKind::Pdf)),
         ("no-extension", None),
     ];
     for (path, expected) in cases {
@@ -97,6 +98,7 @@ fn engine_kind_detection_and_labels_are_stable() {
     for (kind, label) in [
         (EngineKind::Text, "text"),
         (EngineKind::Markdown, "markdown"),
+        (EngineKind::Pdf, "pdf"),
         (EngineKind::Demo, "demo"),
     ] {
         assert_eq!(kind.as_str(), label);
@@ -104,7 +106,12 @@ fn engine_kind_detection_and_labels_are_stable() {
     }
     assert_eq!(
         EngineKind::ALL,
-        [EngineKind::Text, EngineKind::Markdown, EngineKind::Demo]
+        [
+            EngineKind::Text,
+            EngineKind::Markdown,
+            EngineKind::Pdf,
+            EngineKind::Demo
+        ]
     );
 }
 

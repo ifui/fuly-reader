@@ -15,19 +15,22 @@ pub enum EngineKind {
     Text,
     /// Markdown（MD）。
     Markdown,
+    /// PDF 文档。
+    Pdf,
     /// 程序化演示引擎（仅在启用 `demo` feature 时构建）。
     Demo,
 }
 
 impl EngineKind {
     /// 全部已定义的引擎类型。
-    pub const ALL: [Self; 3] = [Self::Text, Self::Markdown, Self::Demo];
+    pub const ALL: [Self; 4] = [Self::Text, Self::Markdown, Self::Pdf, Self::Demo];
 
     /// 返回稳定的诊断用 ASCII 标识。
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Markdown => "markdown",
+            Self::Pdf => "pdf",
             Self::Demo => "demo",
         }
     }
@@ -35,7 +38,8 @@ impl EngineKind {
     /// 根据文件扩展名推断引擎类型，大小写不敏感。
     ///
     /// `.txt` 对应 [`EngineKind::Text`]；`.md`、`.markdown` 对应
-    /// [`EngineKind::Markdown`]；其余返回 `None`。演示引擎不对应文件扩展名。
+    /// [`EngineKind::Markdown`]；`.pdf` 对应 [`EngineKind::Pdf`]；其余返回 `None`。
+    /// 演示引擎不对应文件扩展名。
     pub fn from_path(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?;
         if extension.eq_ignore_ascii_case("txt") {
@@ -43,6 +47,8 @@ impl EngineKind {
         } else if extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
         {
             Some(Self::Markdown)
+        } else if extension.eq_ignore_ascii_case("pdf") {
+            Some(Self::Pdf)
         } else {
             None
         }
@@ -53,7 +59,8 @@ impl EngineKind {
         match self {
             Self::Text => 0,
             Self::Markdown => 1,
-            Self::Demo => 2,
+            Self::Pdf => 2,
+            Self::Demo => 3,
         }
     }
 }
