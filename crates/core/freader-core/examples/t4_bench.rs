@@ -2,8 +2,10 @@
 //!
 //! 运行：`cargo run -p freader-core --features demo --release --example t4_bench`
 //! 可传入一个或多个 worker 数（例如 `-- 16`）只测指定配置。
+//! 加 `--direct` 可绕过 `RenderPipeline`，让每个线程持有独立 worker、复用位图并直接渲染，
+//! 用作同一台机器上的内核算力对照；它不是 T4 管线验收结果。
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use freader_core::demo::{
@@ -58,6 +60,60 @@ fn percentile(sorted: &[Duration], numerator: usize, denominator: usize) -> Dura
     sorted[index]
 }
 
+fn print_worker_latency(workers: usize, wall: Duration, samples: &mut [Duration]) {
+    samples.sort_unstable();
+    let sum: Duration = samples.iter().copied().sum();
+    let mean = sum / u32::try_from(samples.len()).unwrap_or(u32::MAX);
+    let tiles_per_second = samples.len() as f64 / wall.as_secs_f64();
+    println!(
+        "workers={workers:2} wall_ms={:.2} tiles_per_s={:.1} worker_ms_mean={:.2} p50={:.2} p95={:.2}",
+        wall.as_secs_f64() * 1000.0,
+        tiles_per_second,
+        mean.as_secs_f64() * 1000.0,
+        percentile(samples, 50, 100).as_secs_f64() * 1000.0,
+        percentile(samples, 95, 100).as_secs_f64() * 1000.0,
+    );
+}
+
+fn run_direct(workers: usize, requests: &[TileRequest]) {
+    let barrier = Barrier::new(workers + 1);
+    let (wall, mut samples) = std::thread::scope(|scope| {
+        let mut threads = Vec::with_capacity(workers);
+        for worker_index in 0..workers {
+            let barrier = &barrier;
+            threads.push(scope.spawn(move || -> Vec<Duration> {
+                let mut worker = TileWorkerFactory::build(&DemoEngineFactory::new())
+                    .expect("构建直接对照用的演示 worker");
+                barrier.wait();
+                let mut times = Vec::new();
+                let mut reusable = None;
+                for request in requests.iter().skip(worker_index).step_by(workers) {
+                    let started = Instant::now();
+                    let bitmap = worker
+                        .render_tile(request, reusable)
+                        .expect("直接渲染演示 tile")
+                        .expect("演示 tile 有渲染结果");
+                    times.push(started.elapsed());
+                    assert_eq!(
+                        (bitmap.width, bitmap.height),
+                        (request.rect.w, request.rect.h)
+                    );
+                    reusable = Some(bitmap);
+                }
+                times
+            }));
+        }
+        let started = Instant::now();
+        barrier.wait();
+        let mut samples = Vec::with_capacity(requests.len());
+        for thread in threads {
+            samples.extend(thread.join().expect("直接对照线程未正常结束"));
+        }
+        (started.elapsed(), samples)
+    });
+    print_worker_latency(workers, wall, &mut samples);
+}
+
 fn main() {
     let tiles_x = DEMO_PAGE_BASE_WIDTH / TILE_WIDTH;
     let tiles_y = DEMO_PAGE_BASE_HEIGHT / TILE_HEIGHT;
@@ -75,15 +131,51 @@ fn main() {
         total_pixels
     );
 
-    let requested: Vec<usize> =
-        std::env::args().skip(1).filter_map(|argument| argument.parse().ok()).collect();
+    let mut direct = false;
+    let mut requested = Vec::new();
+    for argument in std::env::args().skip(1) {
+        if argument == "--direct" {
+            direct = true;
+        } else if let Ok(workers) = argument.parse::<usize>() {
+            requested.push(workers);
+        } else {
+            eprintln!("未知参数：{argument}；只接受 --direct 和正整数 worker 数");
+            std::process::exit(2);
+        }
+    }
     let worker_counts: Vec<usize> = if requested.is_empty() {
         vec![1, 2, 4, 8, 16]
     } else {
         requested
     };
 
+    let mut requests = Vec::with_capacity(total_tiles);
+    for page in 0..DEMO_PAGE_COUNT {
+        for row in 0..tiles_y {
+            for column in 0..tiles_x {
+                requests.push(TileRequest {
+                    page: PageId(page),
+                    zoom: ZoomLevel::default(),
+                    rect: TileRect {
+                        x: column * TILE_WIDTH,
+                        y: row * TILE_HEIGHT,
+                        w: TILE_WIDTH,
+                        h: TILE_HEIGHT,
+                    },
+                    epoch: 0,
+                });
+            }
+        }
+    }
+
     for workers in worker_counts {
+        if workers == 0 {
+            panic!("worker 数必须大于零");
+        }
+        if direct {
+            run_direct(workers, &requests);
+            continue;
+        }
         let times = Arc::new(Mutex::new(Vec::with_capacity(total_tiles)));
         let pipeline = RenderPipeline::new(
             PipelineConfig {
@@ -95,25 +187,6 @@ fn main() {
             }),
         )
         .expect("创建基准管线");
-
-        let mut requests = Vec::with_capacity(total_tiles);
-        for page in 0..DEMO_PAGE_COUNT {
-            for row in 0..tiles_y {
-                for column in 0..tiles_x {
-                    requests.push(TileRequest {
-                        page: PageId(page),
-                        zoom: ZoomLevel::default(),
-                        rect: TileRect {
-                            x: column * TILE_WIDTH,
-                            y: row * TILE_HEIGHT,
-                            w: TILE_WIDTH,
-                            h: TILE_HEIGHT,
-                        },
-                        epoch: 0,
-                    });
-                }
-            }
-        }
 
         let started = Instant::now();
         for request in &requests {
