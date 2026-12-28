@@ -5,12 +5,14 @@ fuly-reader 以 Apache License, Version 2.0 授权，完整许可文本见 LICEN
 
 本项目通过 path 依赖使用 FUI 作为界面框架。FUI 的版权归 FUI contributors
 所有，同样以 Apache License, Version 2.0 授权；发布二进制或源码包时，请一并
-保留 FUI 的 LICENSE、NOTICE 及其中包含的上游 CPUI 声明。FUI 的声明见
-../fui/NOTICE，许可文本见 ../fui/LICENSE。
+保留 FUI 的 LICENSE、NOTICE、TRADEMARKS.md 及其中包含的上游 CPUI 声明。
+发布包内这些文件位于 licenses/fui/；源码工作区的 FUI 声明见 ../fui/NOTICE，
+许可文本见 ../fui/LICENSE。
 
 本项目使用 PDFium 162.0.8230.0（bblanchon/pdfium-binaries 的 chromium/8230
-预编译包）作为 PDF 渲染引擎。PDFium 主要许可见其包内 licenses/pdfium.txt
-（BSD-3-Clause），其依赖的第三方许可见 licenses/ 目录；分发含 PDFium 的
-产物时，请一并保留该包的 LICENSE 与整个 licenses/ 目录。
+预编译包）作为 PDF 渲染引擎。PDFium 主要许可见包内 licenses/pdfium/licenses/
+pdfium.txt（BSD-3-Clause），其依赖的第三方许可也位于该目录；分发含 PDFium
+的产物时，请一并保留 PDFium 包的 LICENSE 与整个 licenses 目录。
 
-其余第三方依赖的版权与许可声明将在打包阶段统一汇总，并随分发产物提供。
+其余第三方依赖的版权与许可声明尚未完成统一汇总；本最小预览包不是完整发布包，
+正式对外发布前须补齐完整声明。
