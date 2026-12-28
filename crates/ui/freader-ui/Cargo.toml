@@ -14,5 +14,9 @@ freader-md.workspace = true
 freader-text.workspace = true
 fui.workspace = true
 
+[dev-dependencies]
+freader-core = { workspace = true, features = ["demo"] }
+fui-test.workspace = true
+
 [lints]
 workspace = true

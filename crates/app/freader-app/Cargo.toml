@@ -13,6 +13,8 @@ name = "freader"
 path = "src/main.rs"
 
 [dependencies]
+freader-core.workspace = true
+freader-pdf.workspace = true
 freader-ui.workspace = true
 
 [lints]

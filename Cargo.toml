@@ -21,10 +21,12 @@ authors = ["fuly-reader contributors"]
 # 上游 UI 框架：只通过 path 依赖使用，不修改上游仓库。
 fui = { path = "../fui/crates/ui/fui" }
 fui-render = { path = "../fui/crates/render/fui-render" }
+fui-test = { path = "../fui/crates/testing/fui-test" }
 # 项目内 crate。
 freader-core = { path = "crates/core/freader-core" }
 freader-text = { path = "crates/engines/freader-text" }
 freader-md = { path = "crates/engines/freader-md" }
+freader-pdf = { path = "crates/engines/freader-pdf" }
 freader-ui = { path = "crates/ui/freader-ui" }
 # 工程文档 §3.1 已锁定的初始第三方依赖。
 memmap2 = "0.9"
