@@ -1,4 +1,14 @@
 //! fuly-reader TXT 文档引擎。
 //!
-//! T2 阶段将在此实现编码检测、分块解码、行索引与搜索。
-//! 当前为 T0 骨架，尚未提供公开接口。
+//! 提供只读内存映射、编码检测与分块解码、后台行索引、超大单行软换行缓存和搜索。
+
+mod encoding;
+mod engine;
+mod line_index;
+mod mapping;
+mod search;
+mod wrap;
+
+pub use engine::{TextEngine, TextEngineFactory};
+pub use line_index::LineIndexStatus;
+pub use wrap::WrapSegment;

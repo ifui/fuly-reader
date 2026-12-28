@@ -9,7 +9,11 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+aho-corasick.workspace = true
+chardetng.workspace = true
+encoding_rs.workspace = true
 freader-core.workspace = true
+memmap2.workspace = true
 
 [lints]
 workspace = true
