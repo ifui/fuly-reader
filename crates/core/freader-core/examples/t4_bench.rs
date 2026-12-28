@@ -1,0 +1,164 @@
+//! T4 多核扩展基准：100 页 × 4K 演示文档，输出不同 worker 数的吞吐与单块耗时。
+//!
+//! 运行：`cargo run -p freader-core --features demo --release --example t4_bench`
+//! 可传入一个或多个 worker 数（例如 `-- 16`）只测指定配置。
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use freader_core::demo::{
+    DEMO_PAGE_BASE_HEIGHT, DEMO_PAGE_BASE_WIDTH, DEMO_PAGE_COUNT, DemoEngineFactory,
+};
+use freader_core::engine::{DocError, OwnedBitmap, PageId, TileRect, TileRequest, ZoomLevel};
+use freader_core::pipeline::{
+    PipelineConfig, RenderPipeline, RenderPriority, RequestState, TileRenderStatus, TileWorker,
+    TileWorkerFactory,
+};
+
+const TILE_WIDTH: u32 = DEMO_PAGE_BASE_WIDTH / 4;
+const TILE_HEIGHT: u32 = DEMO_PAGE_BASE_HEIGHT / 4;
+
+struct TimedWorker {
+    inner: Box<dyn TileWorker>,
+    times: Arc<Mutex<Vec<Duration>>>,
+}
+
+impl TileWorker for TimedWorker {
+    fn render_tile(
+        &mut self,
+        request: &TileRequest,
+        reusable: Option<OwnedBitmap>,
+    ) -> Result<Option<OwnedBitmap>, DocError> {
+        let started = Instant::now();
+        let result = self.inner.render_tile(request, reusable);
+        self.times.lock().expect("计时互斥量未中毒").push(started.elapsed());
+        result
+    }
+}
+
+struct TimedFactory {
+    times: Arc<Mutex<Vec<Duration>>>,
+}
+
+impl TileWorkerFactory for TimedFactory {
+    fn build(&self) -> Result<Box<dyn TileWorker>, DocError> {
+        let inner = TileWorkerFactory::build(&DemoEngineFactory::new())?;
+        Ok(Box::new(TimedWorker {
+            inner,
+            times: Arc::clone(&self.times),
+        }))
+    }
+}
+
+fn percentile(sorted: &[Duration], numerator: usize, denominator: usize) -> Duration {
+    if sorted.is_empty() {
+        return Duration::ZERO;
+    }
+    let index = (sorted.len() - 1) * numerator / denominator;
+    sorted[index]
+}
+
+fn main() {
+    let tiles_x = DEMO_PAGE_BASE_WIDTH / TILE_WIDTH;
+    let tiles_y = DEMO_PAGE_BASE_HEIGHT / TILE_HEIGHT;
+    let total_tiles = DEMO_PAGE_COUNT * tiles_x as usize * tiles_y as usize;
+    let total_pixels =
+        u64::from(DEMO_PAGE_BASE_WIDTH) * u64::from(DEMO_PAGE_BASE_HEIGHT) * DEMO_PAGE_COUNT as u64;
+    println!(
+        "geometry={}x{} pages={} tiles={} tile={}x{} pixels={}",
+        DEMO_PAGE_BASE_WIDTH,
+        DEMO_PAGE_BASE_HEIGHT,
+        DEMO_PAGE_COUNT,
+        total_tiles,
+        TILE_WIDTH,
+        TILE_HEIGHT,
+        total_pixels
+    );
+
+    let requested: Vec<usize> =
+        std::env::args().skip(1).filter_map(|argument| argument.parse().ok()).collect();
+    let worker_counts: Vec<usize> = if requested.is_empty() {
+        vec![1, 2, 4, 8, 16]
+    } else {
+        requested
+    };
+
+    for workers in worker_counts {
+        let times = Arc::new(Mutex::new(Vec::with_capacity(total_tiles)));
+        let pipeline = RenderPipeline::new(
+            PipelineConfig {
+                workers: Some(workers),
+                memory_budget_bytes: 256 * 1024 * 1024,
+            },
+            Arc::new(TimedFactory {
+                times: Arc::clone(&times),
+            }),
+        )
+        .expect("创建基准管线");
+
+        let mut requests = Vec::with_capacity(total_tiles);
+        for page in 0..DEMO_PAGE_COUNT {
+            for row in 0..tiles_y {
+                for column in 0..tiles_x {
+                    requests.push(TileRequest {
+                        page: PageId(page),
+                        zoom: ZoomLevel::default(),
+                        rect: TileRect {
+                            x: column * TILE_WIDTH,
+                            y: row * TILE_HEIGHT,
+                            w: TILE_WIDTH,
+                            h: TILE_HEIGHT,
+                        },
+                        epoch: 0,
+                    });
+                }
+            }
+        }
+
+        let started = Instant::now();
+        for request in &requests {
+            assert_eq!(
+                pipeline.request(*request, RenderPriority::Visible),
+                RequestState::Queued
+            );
+        }
+        let mut received = 0;
+        while received < total_tiles {
+            while let Some(result) = pipeline.poll() {
+                assert!(matches!(result.status, TileRenderStatus::Ready(_)));
+                received += 1;
+            }
+            if received < total_tiles {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+        let wall = started.elapsed();
+
+        let mut samples = times.lock().expect("计时互斥量未中毒").clone();
+        samples.sort_unstable();
+        let sum: Duration = samples.iter().copied().sum();
+        let mean = sum / u32::try_from(samples.len()).unwrap_or(u32::MAX);
+        let p50 = percentile(&samples, 50, 100);
+        let p95 = percentile(&samples, 95, 100);
+        let tiles_per_second = total_tiles as f64 / wall.as_secs_f64();
+        let megapixels_per_second = total_pixels as f64 / wall.as_secs_f64() / 1_000_000.0;
+        println!(
+            "workers={workers:2} wall_ms={:.2} tiles_per_s={:.1} Mpix_per_s={:.1} worker_ms_mean={:.2} p50={:.2} p95={:.2}",
+            wall.as_secs_f64() * 1000.0,
+            tiles_per_second,
+            megapixels_per_second,
+            mean.as_secs_f64() * 1000.0,
+            p50.as_secs_f64() * 1000.0,
+            p95.as_secs_f64() * 1000.0,
+        );
+        let stats = pipeline.stats();
+        println!(
+            "  cache_mib={:.2} pool_mib={:.2} reused={} hits={} misses={}",
+            stats.cache_bytes as f64 / (1024.0 * 1024.0),
+            stats.pool_bytes as f64 / (1024.0 * 1024.0),
+            stats.reused_buffers,
+            stats.cache_hits,
+            stats.cache_misses,
+        );
+    }
+}
