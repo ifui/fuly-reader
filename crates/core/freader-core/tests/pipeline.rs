@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -118,6 +119,18 @@ fn wait_for(pipeline: &RenderPipeline, count: usize, timeout: Duration) -> Vec<T
         thread::sleep(Duration::from_millis(1));
     }
     received
+}
+
+fn wait_for_rendered(rendered: &AtomicUsize, minimum: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while rendered.load(Ordering::SeqCst) < minimum {
+        assert!(
+            Instant::now() < deadline,
+            "等待至少 {minimum} 次渲染完成超时，目前 {} 次",
+            rendered.load(Ordering::SeqCst)
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn ready_bitmap(result: TileRenderResult) -> OwnedBitmap {
@@ -539,4 +552,91 @@ fn one_job_per_worker_runs_on_distinct_threads() {
         pipeline.stats().completed_results,
         u64::try_from(worker_count).expect("测试 worker 数可表示为 u64")
     );
+}
+
+#[test]
+fn completed_results_are_bounded_until_polled_again() {
+    let worker_count = 2;
+    let total = 12;
+    let rendered = Arc::new(AtomicUsize::new(0));
+    let count_render = Arc::clone(&rendered);
+    let pipeline = RenderPipeline::new(
+        PipelineConfig {
+            workers: Some(worker_count),
+            memory_budget_bytes: 256 * 1024,
+        },
+        factory(move |_| {
+            let count_render = Arc::clone(&count_render);
+            worker(move |request, reusable| {
+                let bitmap = pattern(request, reusable)?;
+                count_render.fetch_add(1, Ordering::SeqCst);
+                Ok(bitmap)
+            })
+        }),
+    )
+    .expect("创建两 worker 管线");
+
+    for page in 0..total {
+        assert_eq!(
+            pipeline.request(request(page, 24, 12, 0), RenderPriority::Visible),
+            RequestState::Queued
+        );
+    }
+    // 无人取走结果时，两个 worker 填满可缓冲的位置后必须停下等待，而不是把 12 块全渲染出来。
+    wait_for_rendered(&rendered, worker_count, Duration::from_secs(5));
+    thread::sleep(Duration::from_millis(100));
+    let unpolled = rendered.load(Ordering::SeqCst);
+    assert!(
+        unpolled < total,
+        "未轮询时不应把全部 {total} 个结果都渲染完，实际 {unpolled} 个"
+    );
+
+    // 轮询腾出位置后，被背压阻塞的 worker 必须继续工作，且不能丢失或重复结果。
+    let received = wait_for(&pipeline, total, Duration::from_secs(5));
+    let pages: HashSet<usize> = received.iter().map(|result| result.request.page.0).collect();
+    assert_eq!(pages.len(), total);
+    assert_eq!(rendered.load(Ordering::SeqCst), total);
+    assert_eq!(pipeline.stats().completed_results, total as u64);
+}
+
+#[test]
+fn drop_wakes_workers_blocked_on_full_result_queue() {
+    let worker_count = 2;
+    let total = 12;
+    let rendered = Arc::new(AtomicUsize::new(0));
+    let count_render = Arc::clone(&rendered);
+    let pipeline = RenderPipeline::new(
+        PipelineConfig {
+            workers: Some(worker_count),
+            memory_budget_bytes: 256 * 1024,
+        },
+        factory(move |_| {
+            let count_render = Arc::clone(&count_render);
+            worker(move |request, reusable| {
+                let bitmap = pattern(request, reusable)?;
+                count_render.fetch_add(1, Ordering::SeqCst);
+                Ok(bitmap)
+            })
+        }),
+    )
+    .expect("创建两 worker 管线");
+
+    for page in 0..total {
+        assert_eq!(
+            pipeline.request(request(page, 24, 12, 0), RenderPriority::Visible),
+            RequestState::Queued
+        );
+    }
+    wait_for_rendered(&rendered, worker_count * 2, Duration::from_secs(5));
+    let (done_tx, done_rx) = mpsc::channel();
+    let dropper = thread::spawn(move || {
+        drop(pipeline);
+        done_tx.send(()).expect("通知 Drop 完成");
+    });
+    let completed = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+    assert!(
+        completed,
+        "结果队列已满时 Drop 必须关闭接收端并唤醒阻塞的 worker，不能等待 join 挂起"
+    );
+    dropper.join().expect("负责 Drop 的测试线程正常结束");
 }

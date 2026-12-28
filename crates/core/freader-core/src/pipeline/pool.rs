@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 
 use super::cache::{CacheState, TileKey, valid_tile_rect};
 use super::scheduler::{
@@ -21,6 +21,12 @@ pub const AUTO_WORKER_CAP: usize = 16;
 
 /// 显式配置允许的最大 worker 数量。
 pub const MAX_WORKER_COUNT: usize = 64;
+
+/// 完成结果队列最多保留的未取走结果数。
+///
+/// 队列满后 worker 会阻塞在下一次投递，等待调用方 `poll` 腾出位置；这样即使调用方
+/// 短暂被抢占，也不会在通道里无限囤积完整位图；上限不随 worker 数增长。
+const MAX_PENDING_RESULTS: usize = 4;
 
 /// 建议默认 worker 数：可用逻辑核数减一，至少 1，最多 [`AUTO_WORKER_CAP`]。
 pub fn automatic_worker_count() -> usize {
@@ -87,7 +93,7 @@ pub struct RenderPipeline {
     shared: Arc<PipelineShared>,
     visible_tx: Option<Sender<TileRequest>>,
     prefetch_tx: Option<Sender<TileRequest>>,
-    results_rx: Receiver<TileRenderResult>,
+    results_rx: Option<Receiver<TileRenderResult>>,
     handles: Vec<JoinHandle<()>>,
     worker_count: usize,
     memory_budget_bytes: usize,
@@ -118,7 +124,10 @@ impl RenderPipeline {
 
         let (visible_tx, visible_rx) = unbounded::<TileRequest>();
         let (prefetch_tx, prefetch_rx) = unbounded::<TileRequest>();
-        let (result_tx, results_rx) = unbounded::<TileRenderResult>();
+        // 未轮询的完成结果持有完整位图；有界队列把完成结果的数量限制在固定常数，
+        // 主线程被抢占时 worker 会通过反压暂停继续渲染，不再无限囤积结果。
+        let (result_tx, results_rx) =
+            bounded::<TileRenderResult>(worker_count.min(MAX_PENDING_RESULTS));
         let shared = Arc::new(PipelineShared::new(
             CacheState::new(config.memory_budget_bytes),
             result_tx,
@@ -138,6 +147,7 @@ impl RenderPipeline {
                     shared.closing.store(true, Ordering::Release);
                     drop(visible_tx);
                     drop(prefetch_tx);
+                    drop(results_rx);
                     for handle in handles {
                         let _ = handle.join();
                     }
@@ -152,7 +162,7 @@ impl RenderPipeline {
             shared,
             visible_tx: Some(visible_tx),
             prefetch_tx: Some(prefetch_tx),
-            results_rx,
+            results_rx: Some(results_rx),
             handles,
             worker_count,
             memory_budget_bytes: config.memory_budget_bytes,
@@ -216,7 +226,7 @@ impl RenderPipeline {
     /// 非阻塞取出一条新 epoch 的完成结果；过期结果会被丢弃并计入统计。
     pub fn poll(&self) -> Option<TileRenderResult> {
         loop {
-            let result = self.results_rx.try_recv().ok()?;
+            let result = self.results_rx.as_ref()?.try_recv().ok()?;
             let key = TileKey::from_request(&result.request);
             let epoch = result.request.epoch;
             if !self.shared.is_current_epoch(epoch) {
@@ -266,6 +276,8 @@ impl Drop for RenderPipeline {
         self.shared.closing.store(true, Ordering::Release);
         drop(self.visible_tx.take());
         drop(self.prefetch_tx.take());
+        // 先关闭结果接收端，唤醒因结果队列已满而阻塞在 send 的 worker。
+        drop(self.results_rx.take());
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
