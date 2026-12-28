@@ -1,16 +1,27 @@
-//! 最小 PDF 阅读界面：工具栏、翻页、缩放和位图页面视图。
+//! 最小 PDF 阅读界面：工具栏、翻页、缩放和异步 tile 页面视图。
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use freader_core::engine::{
-    DocEngine, DocInfo, DocSource, OpenOpts, PageId, PageSize, TileRect, TileRequest, ZoomLevel,
+    DocEngine, DocInfo, DocSource, OpenOpts, PageId, PageSize, TileRequest, ZoomLevel,
+};
+use freader_core::pipeline::{
+    PipelineConfig, RenderPipeline, RenderPriority, RequestState, TileRenderStatus,
 };
 use fui::{App, Bitmap, Key, Options, Scrollbar, Ui};
+
+#[cfg(test)]
+mod tests;
+mod tiles;
+
+use tiles::{SharedEngineWorkerFactory, plan_tiles, tile_columns, to_fui_bitmap};
 
 const ZOOM_STEP: u16 = 25;
 const MIN_ZOOM: u16 = 25;
 const MAX_ZOOM: u16 = 400;
+const RENDER_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 /// freader 的 PDF 阅读窗口。
 ///
@@ -22,25 +33,33 @@ pub struct ReaderApp {
 }
 
 enum ReaderState {
-    Ready(Viewer),
+    Ready(Box<Viewer>),
     Error { title: String, message: String },
 }
 
 /// 已打开的文档视图状态。
 struct Viewer {
-    engine: Box<dyn DocEngine>,
+    engine: Arc<dyn DocEngine>,
+    pipeline: RenderPipeline,
     info: DocInfo,
     page_index: usize,
     zoom: ZoomLevel,
-    bitmap: Option<Bitmap>,
     page_pixels: PageSize,
+    tiles: Vec<TileView>,
+    pending: usize,
+    epoch: u64,
     error: Option<String>,
+}
+
+struct TileView {
+    request: TileRequest,
+    bitmap: Option<Bitmap>,
 }
 
 impl ReaderApp {
     /// 使用已构建的引擎打开本地文档。
     ///
-    /// 打开失败不会返回错误；窗口会显示来源路径和引擎给出的错误文本。
+    /// 打开或创建渲染管线失败不会 panic；窗口会显示来源路径和错误文本。
     /// 传入的引擎须为 `PDFium` 引擎或遵循同一契约、页尺寸在请求缩放范围内有效的引擎。
     pub fn load(mut engine: Box<dyn DocEngine>, source: &Path) -> Self {
         let source_label = source.display().to_string();
@@ -48,16 +67,28 @@ impl ReaderApp {
         let mut progress = |_| {};
         match engine.open(&doc_source, &OpenOpts::default(), &mut progress) {
             Ok(info) => {
+                let engine: Arc<dyn DocEngine> = Arc::from(engine);
+                let factory = SharedEngineWorkerFactory::new(Arc::clone(&engine));
+                let pipeline =
+                    match RenderPipeline::new(PipelineConfig::default(), Arc::new(factory)) {
+                        Ok(pipeline) => pipeline,
+                        Err(error) => {
+                            return Self::error(source_label, format!("无法启动渲染管线：{error}"));
+                        }
+                    };
                 let Some(initial_zoom) = ZoomLevel::from_percent(ZoomLevel::DEFAULT_PERCENT) else {
                     return Self::error(source_label, "默认缩放值超出支持范围。");
                 };
                 let mut viewer = Viewer {
                     engine,
+                    pipeline,
                     info,
                     page_index: 0,
                     zoom: initial_zoom,
-                    bitmap: None,
                     page_pixels: PageSize::ZERO,
+                    tiles: Vec::new(),
+                    pending: 0,
+                    epoch: 0,
                     error: None,
                 };
                 if viewer.info.page_count == 0 {
@@ -67,7 +98,7 @@ impl ReaderApp {
                 }
                 Self {
                     source_label: Arc::from(source_label),
-                    state: ReaderState::Ready(viewer),
+                    state: ReaderState::Ready(Box::new(viewer)),
                 }
             }
             Err(error) => Self::error(source_label, error.to_string()),
@@ -102,12 +133,17 @@ impl App for ReaderApp {
 
 impl Viewer {
     fn refresh(&mut self) {
-        self.bitmap = None;
+        self.page_pixels = PageSize::ZERO;
+        self.tiles.clear();
+        self.pending = 0;
         self.error = None;
-        let Some(zoom) = ZoomLevel::from_percent(self.zoom.percent()) else {
-            self.error = Some("缩放值超出支持范围。".to_owned());
+        let Some(epoch) = self.epoch.checked_add(1) else {
+            self.error = Some("页面视图代数已耗尽，无法继续渲染。".to_owned());
             return;
         };
+        self.epoch = epoch;
+        self.pipeline.set_epoch(epoch);
+        let zoom = self.zoom;
         let size = self.engine.page_size(PageId(self.page_index), zoom);
         self.page_pixels = size;
         if size.width == 0 || size.height == 0 {
@@ -115,42 +151,86 @@ impl Viewer {
             return;
         }
 
-        let request = TileRequest {
-            page: PageId(self.page_index),
-            zoom,
-            rect: TileRect {
-                x: 0,
-                y: 0,
-                w: size.width,
-                h: size.height,
-            },
-            epoch: 0,
-        };
-        let Some(bitmap) = self.engine.render_tile(&request) else {
-            self.error = Some("引擎未返回页面位图。".to_owned());
-            return;
-        };
-        let expected_bytes = match (bitmap.width as usize)
-            .checked_mul(bitmap.height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-        {
-            Some(value) => value,
-            None => {
-                self.error = Some("页面位图尺寸溢出。".to_owned());
-                return;
+        self.tiles = plan_tiles(size)
+            .into_iter()
+            .map(|rect| TileView {
+                request: TileRequest {
+                    page: PageId(self.page_index),
+                    zoom,
+                    rect,
+                    epoch,
+                },
+                bitmap: None,
+            })
+            .collect();
+        let mut request_error = None;
+        for index in 0..self.tiles.len() {
+            let request = self.tiles[index].request;
+            match self.pipeline.request(request, RenderPriority::Visible) {
+                RequestState::Queued | RequestState::AlreadyInFlight => self.pending += 1,
+                RequestState::Cached => {
+                    let bitmap = self.pipeline.cached_tile(&request);
+                    match bitmap.and_then(to_fui_bitmap) {
+                        Some(bitmap) if bitmap.size() == (request.rect.w, request.rect.h) => {
+                            self.tiles[index].bitmap = Some(bitmap);
+                        }
+                        _ => {
+                            request_error.get_or_insert_with(|| {
+                                "缓存中的页面位图无效，无法显示。".to_owned()
+                            });
+                        }
+                    }
+                }
+                RequestState::Rejected => {
+                    request_error.get_or_insert_with(|| "页面渲染请求无效。".to_owned());
+                    break;
+                }
+                RequestState::Stale => {
+                    request_error.get_or_insert_with(|| "页面渲染请求已过期。".to_owned());
+                    break;
+                }
+                RequestState::Unavailable => {
+                    request_error.get_or_insert_with(|| "渲染管线当前不可用。".to_owned());
+                    break;
+                }
             }
-        };
-        if bitmap.width != size.width
-            || bitmap.height != size.height
-            || bitmap.stride as usize != size.width as usize * 4
-            || bitmap.pixels.len() != expected_bytes
-        {
-            self.error = Some("引擎返回的页面位图尺寸或布局不符合契约。".to_owned());
-            return;
         }
-        match Bitmap::from_rgba(bitmap.width, bitmap.height, bitmap.pixels.into_vec()) {
-            Some(bitmap) => self.bitmap = Some(bitmap),
-            None => self.error = Some("页面位图无效，无法显示。".to_owned()),
+        if request_error.is_some() {
+            self.error = request_error;
+        }
+    }
+
+    fn poll_results(&mut self) {
+        while let Some(result) = self.pipeline.poll() {
+            let request = result.request;
+            if request.epoch != self.epoch {
+                continue;
+            }
+            let Some(index) = self.tiles.iter().position(|tile| tile.request == request) else {
+                continue;
+            };
+            self.pending = self.pending.saturating_sub(1);
+            match result.status {
+                TileRenderStatus::Ready(bitmap) => {
+                    if bitmap.width != request.rect.w || bitmap.height != request.rect.h {
+                        self.record_error("引擎返回的页面位图尺寸或布局不符合契约。");
+                    } else if let Some(bitmap) = to_fui_bitmap(bitmap) {
+                        self.tiles[index].bitmap = Some(bitmap);
+                    } else {
+                        self.record_error("引擎返回的页面位图尺寸或布局不符合契约。");
+                    }
+                }
+                TileRenderStatus::Empty => {
+                    self.record_error("引擎未返回页面位图。");
+                }
+                TileRenderStatus::Failed(message) => self.record_error(message),
+            }
+        }
+    }
+
+    fn record_error(&mut self, message: impl Into<String>) {
+        if self.error.is_none() {
+            self.error = Some(message.into());
         }
     }
 
@@ -234,6 +314,7 @@ fn ui_error(ui: &mut Ui<'_>, source_label: &str, title: &str, message: &str) {
 }
 
 fn ui_viewer(ui: &mut Ui<'_>, viewer: &mut Viewer, source_label: &str) {
+    viewer.poll_results();
     viewer.handle_keys(ui);
 
     ui.column().w_fill().h_fill().p(16).gap(10).children(|ui| {
@@ -278,6 +359,11 @@ fn ui_viewer(ui: &mut Ui<'_>, viewer: &mut Viewer, source_label: &str) {
         if let Some(error) = &viewer.error {
             ui.text(format_args!("渲染失败：{error}"));
         }
+        let loading =
+            viewer.error.is_none() && viewer.tiles.iter().any(|tile| tile.bitmap.is_none());
+        if loading {
+            ui.text("正在准备页面…");
+        }
 
         ui.scroll()
             .both_axes()
@@ -285,15 +371,36 @@ fn ui_viewer(ui: &mut Ui<'_>, viewer: &mut Viewer, source_label: &str) {
             .h_fill()
             .scrollbar(Scrollbar::Scroll)
             .children(|ui| {
-                if let Some(bitmap) = &viewer.bitmap {
-                    ui.image(bitmap)
-                        .size(viewer.page_pixels.width, viewer.page_pixels.height)
-                        .alt(format_args!("PDF 第 {} 页", viewer.page_index + 1));
-                } else if viewer.error.is_none() {
-                    ui.text("正在准备页面…");
+                let columns = tile_columns(viewer.page_pixels);
+                if columns == 0 {
+                    return;
+                }
+                for row in viewer.tiles.chunks(columns) {
+                    ui.row().gap(0).children(|ui| {
+                        for tile in row {
+                            let width = tile.request.rect.w;
+                            let height = tile.request.rect.h;
+                            if let Some(bitmap) = &tile.bitmap {
+                                ui.image(bitmap)
+                                    .size(width, height)
+                                    .alt(format_args!("PDF 第 {} 页", viewer.page_index + 1));
+                            } else {
+                                ui.canvas(width, height).paint(|painter| {
+                                    let color = painter.theme().secondary;
+                                    painter.rect(
+                                        fui::Rect::new(0.0, 0.0, width as f32, height as f32),
+                                        color,
+                                    );
+                                });
+                            }
+                        }
+                    });
                 }
             });
     });
+    if viewer.pending > 0 {
+        ui.request_repaint_after(RENDER_POLL_INTERVAL);
+    }
 }
 
 /// 启动 FUI 阅读窗口。

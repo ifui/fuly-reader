@@ -909,6 +909,7 @@ version = "0.1.0"
 dependencies = [
  "freader-core",
  "freader-md",
+ "freader-pdf",
  "freader-text",
  "fui",
  "fui-test",

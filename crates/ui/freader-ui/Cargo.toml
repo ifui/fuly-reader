@@ -16,6 +16,7 @@ fui.workspace = true
 
 [dev-dependencies]
 freader-core = { workspace = true, features = ["demo"] }
+freader-pdf.workspace = true
 fui-test.workspace = true
 
 [lints]
