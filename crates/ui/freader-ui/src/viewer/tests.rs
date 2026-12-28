@@ -260,6 +260,11 @@ fn settle_visible(harness: &mut Harness<ReaderApp>) -> Vec<usize> {
 fn large_page_requests_visible_tiles_then_releases_offscreen_bitmaps() {
     let app = ReaderApp::load(Box::new(LargePageEngine), Path::new("large.pdf"));
     let mut harness = Harness::with(Setup::new().size(1000, 700), app);
+    assert_eq!(
+        viewer_state(&harness).pipeline.worker_count(),
+        1,
+        "PDFium 串行后端不应为窗口启动多个渲染 worker"
+    );
     let top = settle_visible(&mut harness);
     let total_tiles = viewer_state(&harness).tiles.len();
     assert!(total_tiles > top.len(), "大页应分成多屏 tile");

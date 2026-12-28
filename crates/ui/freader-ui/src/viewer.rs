@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use freader_core::engine::{
-    DocEngine, DocInfo, DocSource, OpenOpts, PageId, PageSize, TileRequest, ZoomLevel,
+    DocEngine, DocInfo, DocSource, EngineKind, OpenOpts, PageId, PageSize, TileRequest, ZoomLevel,
 };
 use freader_core::pipeline::{
     PipelineConfig, RenderPipeline, RenderPriority, RequestState, TileRenderStatus,
@@ -76,7 +76,7 @@ impl ReaderApp {
                 let engine: Arc<dyn DocEngine> = Arc::from(engine);
                 let factory = SharedEngineWorkerFactory::new(Arc::clone(&engine));
                 let pipeline =
-                    match RenderPipeline::new(PipelineConfig::default(), Arc::new(factory)) {
+                    match RenderPipeline::new(pipeline_config(engine.kind()), Arc::new(factory)) {
                         Ok(pipeline) => pipeline,
                         Err(error) => {
                             return Self::error(source_label, format!("无法启动渲染管线：{error}"));
@@ -125,6 +125,21 @@ impl ReaderApp {
             },
         }
     }
+}
+
+/// 阅读窗口的管线配置。
+///
+/// M0 的 `PDFium` 后端由 `thread_safe` 绑定在每次调用上持全局锁，多 worker 不会并行渲染，
+/// 反而会各自保留 `PDFium` 的临时页。真实 PDF 基准中单 worker 与 16 worker 的翻页/滚动耗时相当，
+/// 但单 worker 的进程私有内存峰值明显更低，因此 PDF 只保留一个渲染 worker。
+fn pipeline_config(kind: EngineKind) -> PipelineConfig {
+    if kind == EngineKind::Pdf {
+        return PipelineConfig {
+            workers: Some(1),
+            ..PipelineConfig::default()
+        };
+    }
+    PipelineConfig::default()
 }
 
 impl App for ReaderApp {
