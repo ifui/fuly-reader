@@ -9,6 +9,13 @@ use fui::{Bitmap, Color, Options, Theme};
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../../assets/brand/fuly-reader-icon.png");
 const BRAND_MARK_PNG: &[u8] = include_bytes!("../../../../assets/brand/fuly-reader-mark-256.png");
 
+/// 工作区与单文档窗口共用的最小逻辑宽度。
+///
+/// 再窄时展开的 224px 导航栏加上把手会挤压文档区与单文档工具栏。
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 960.0;
+/// 窗口最小逻辑高度：展开态下保留足够的阅读区，并让侧栏底部导出与说明可见。
+pub(crate) const MIN_WINDOW_HEIGHT: f32 = 640.0;
+
 /// 阅读台面与导航轨道的白黑配色。
 pub(crate) fn light_theme() -> Theme {
     Theme {
@@ -85,6 +92,7 @@ pub(crate) fn brand_mark() -> Bitmap {
 pub(crate) fn window_options(title: &str, width: f32, height: f32) -> Options {
     Options::new(title)
         .size(width, height)
+        .min_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
         .themes(light_theme(), dark_theme())
         .icon(app_icon())
 }
@@ -102,5 +110,10 @@ mod tests {
         assert!(!light.is_dark() && dark.is_dark());
         assert_eq!(brand_mark().size(), (256, 256));
         assert_eq!(app_icon().size(), (256, 256));
+        let options = window_options("fuly-reader", 1240.0, 820.0);
+        assert_eq!(
+            options.min_size,
+            Some((MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT))
+        );
     }
 }

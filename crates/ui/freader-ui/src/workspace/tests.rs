@@ -10,9 +10,10 @@ use freader_core::engine::{
     Capabilities, DocEngine, DocError, DocInfo, DocSource, EngineKind, Line, OpenOpts, OutlineNode,
     OwnedBitmap, PageId, PageSize, SearchHit, SearchOpts, TileRequest, ZoomLevel,
 };
-use fui::Shortcut;
+use fui::{Rect, Shortcut};
 use fui_test::{Harness, Role, Setup};
 
+use crate::appearance::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, light_theme};
 use crate::session_log::SessionLog;
 
 use super::*;
@@ -391,4 +392,205 @@ fn keyboard_open_reaches_system_dialog_and_chosen_paths_open_tabs() {
     assert_eq!(harness.app.active, Some(2));
     assert!(harness.find(Role::Tab, "从对话框选择-a.pdf").is_some());
     assert!(harness.find(Role::Tab, "从对话框选择-b.pdf").is_some());
+}
+
+fn pixel(harness: &Harness<ReaderWorkspace>, x: u32, y: u32) -> u32 {
+    let snapshot = harness.snapshot();
+    assert!(
+        x < snapshot.width && y < snapshot.height,
+        "像素 ({x}, {y}) 超出窗口"
+    );
+    snapshot.pixels[(y * snapshot.width + x) as usize] & 0x00ff_ffff
+}
+
+fn assert_pixel(harness: &Harness<ReaderWorkspace>, x: u32, y: u32, expected: u32, what: &str) {
+    let actual = pixel(harness, x, y);
+    assert_eq!(
+        actual, expected,
+        "{what}：像素 ({x}, {y}) 为 #{actual:06x}，应为 #{expected:06x}"
+    );
+}
+
+fn center_x(rect: Rect) -> f32 {
+    rect.x + rect.w / 2.0
+}
+
+/// 按 UI 设计文档校正后的框架尺寸：顶栏 51px（含线）、导航宽度、页面居中，
+/// 以及最小窗口下展开侧栏的底部操作区仍然完整可见。
+#[test]
+fn documented_frame_metrics_hold_at_default_and_minimum_window() {
+    let gate = Arc::new(Gate::default());
+    gate.release();
+    let app = ReaderWorkspace::new(SessionLog::disabled(), gated_opener(Arc::clone(&gate)));
+    let mut harness = Harness::with(Setup::new().size(1240, 820).theme(light_theme()), app);
+    harness.app.open_path(Path::new("alpha.pdf"));
+    wait_ready(&mut harness, 1);
+    wait_image(&mut harness, "PDF 第 1 页");
+
+    // 顶栏总高 51px：内容行 50px + 底部 1px 细线，细线下方就是阅读台面。
+    assert_pixel(&harness, 1200, 0, 0xffffff, "顶栏首行");
+    assert_pixel(&harness, 1200, 49, 0xffffff, "顶栏内容行末行");
+    assert_pixel(&harness, 1200, 50, 0xd8d8d8, "顶栏底部细线");
+    assert_pixel(&harness, 1200, 51, 0xf2f2f2, "细线下方的阅读台面");
+
+    // 收起态：64px 导航轨 + 12px 把手列，页面在剩余文档区居中。
+    assert_pixel(&harness, 10, 180, 0xfafafa, "收起导航轨");
+    assert_pixel(&harness, 70, 180, 0xf2f2f2, "收起把手列");
+    assert_pixel(&harness, 76, 180, 0xd8d8d8, "收起竖线");
+    let page = harness.get(Role::Image, "PDF 第 1 页").rect();
+    assert!(
+        (center_x(page) - 664.0).abs() <= 0.5,
+        "收起侧栏后页面应居中于文档区：{page:?}"
+    );
+    assert!(
+        page.x >= 88.0 && page.x + page.w <= 1240.0,
+        "页面不应侵入导航：{page:?}"
+    );
+
+    // 展开态：224px 导航 + 12px 把手列，竖线随右边界移动，页面重新居中。
+    expand_sidebar(&mut harness);
+    wait_image(&mut harness, "PDF 第 1 页");
+    assert_pixel(&harness, 76, 180, 0xfafafa, "展开导航表面");
+    assert_pixel(&harness, 200, 180, 0xfafafa, "展开导航表面右侧");
+    assert_pixel(&harness, 236, 180, 0xd8d8d8, "展开竖线");
+    let page = harness.get(Role::Image, "PDF 第 1 页").rect();
+    assert!(
+        (center_x(page) - 744.0).abs() <= 0.5,
+        "展开侧栏后页面应居中于文档区：{page:?}"
+    );
+
+    // 最小窗口：960×640 下展开侧栏，底部操作与说明仍完整可见，页面重新居中。
+    let app = ReaderWorkspace::new(SessionLog::disabled(), gated_opener(Arc::clone(&gate)));
+    let mut harness = Harness::with(
+        Setup::new()
+            .size(MIN_WINDOW_WIDTH as u32, MIN_WINDOW_HEIGHT as u32)
+            .theme(light_theme()),
+        app,
+    );
+    harness.app.open_path(Path::new("alpha.pdf"));
+    wait_ready(&mut harness, 1);
+    wait_image(&mut harness, "PDF 第 1 页");
+    expand_sidebar(&mut harness);
+    wait_image(&mut harness, "PDF 第 1 页");
+
+    let export = harness.get(Role::Button, "导出诊断日志").rect();
+    assert!(
+        export.y >= HEADER_HEIGHT && export.y + export.h <= MIN_WINDOW_HEIGHT,
+        "最小高度下导出按钮应完整可见：{export:?}"
+    );
+    let note = harness.get(Role::Label, "本地读取 · 不修改原文件").rect();
+    assert!(
+        note.y >= HEADER_HEIGHT && note.y + note.h <= MIN_WINDOW_HEIGHT,
+        "最小高度下底部说明应完整可见：{note:?}"
+    );
+    assert!(export.y + export.h <= note.y, "导出按钮与说明不应重叠");
+    assert!(
+        note.x >= 0.0 && note.x + note.w <= SIDEBAR_WIDTH,
+        "底部说明不应溢出侧栏：{note:?}"
+    );
+    assert!(
+        export.x >= 0.0 && export.x + export.w <= SIDEBAR_WIDTH,
+        "导出按钮不应溢出侧栏：{export:?}"
+    );
+    let page = harness.get(Role::Image, "PDF 第 1 页").rect();
+    assert!(
+        (center_x(page) - 604.0).abs() <= 0.5,
+        "最小窗口展开侧栏后页面应居中：{page:?}"
+    );
+    assert!(
+        page.x >= 248.0 && page.x + page.w <= MIN_WINDOW_WIDTH,
+        "最小窗口下页面不应被侧栏遮住：{page:?}"
+    );
+}
+
+/// 空、加载、失败三类状态页共用居中的窄栏：标题、说明、按钮与文档区同轴，
+/// 长错误文案限宽换行而不贴着左边缘铺开。
+#[test]
+fn status_pages_are_centered_and_constrain_their_copy() {
+    const EMPTY_HINT: &str = "从左侧栏打开文档。每个文档都有独立标签，可同时保留并快速切换。";
+    const EMPTY_SHORTCUT: &str = "Ctrl+O 打开文档 · Ctrl+W 关闭当前标签";
+    const ERROR_MESSAGE: &str = "测试：这个文件无法打开，因为页目录已经损坏，无法建立页码索引。请确认文件完整后重试，或者先导出诊断日志以便排查问题。";
+    const ERROR_NOTE: &str = "当前标签不会影响其他文档；也可以从顶部标签栏关闭它。";
+    const CENTER: f32 = 664.0;
+
+    let app = ReaderWorkspace::without_opener(SessionLog::disabled());
+    let mut harness = Harness::with(Setup::new().size(1240, 820), app);
+    harness.frame();
+    let title = harness.get(Role::Heading, "开始阅读").rect();
+    assert!(
+        (center_x(title) - CENTER).abs() <= 0.5,
+        "空状态标题应与文档区同轴：{title:?}"
+    );
+    let hint = harness.get(Role::Label, EMPTY_HINT).rect();
+    assert!(
+        (center_x(hint) - CENTER).abs() <= 0.5,
+        "空状态说明应与文档区同轴：{hint:?}"
+    );
+    assert!(
+        hint.w <= STATUS_PAGE_MAX_WIDTH + 0.5,
+        "空状态说明应限制在内容栏内：{hint:?}"
+    );
+    let shortcut = harness.get(Role::Label, EMPTY_SHORTCUT).rect();
+    assert!(
+        (center_x(shortcut) - CENTER).abs() <= 0.5,
+        "空状态快捷键提示应与文档区同轴：{shortcut:?}"
+    );
+
+    // 加载态：门闩挡住引擎构建时，标题与文件名同样居中。
+    let gate = Arc::new(Gate::default());
+    let app = ReaderWorkspace::new(SessionLog::disabled(), gated_opener(Arc::clone(&gate)));
+    let mut harness = Harness::with(Setup::new().size(1240, 820), app);
+    let release = ReleaseOnDrop(Arc::clone(&gate));
+    harness.app.open_path(Path::new("正在载入的文档.pdf"));
+    harness.frame();
+    assert!(
+        gate.wait_until_entered(1, Duration::from_secs(5)),
+        "打开线程未进入门闩"
+    );
+    let heading = harness.get(Role::Heading, "正在打开文档…").rect();
+    assert!(
+        (center_x(heading) - CENTER).abs() <= 0.5,
+        "加载状态标题应与文档区同轴：{heading:?}"
+    );
+    let name = harness.get(Role::Label, "正在载入的文档.pdf").rect();
+    assert!(
+        (center_x(name) - CENTER).abs() <= 0.5,
+        "加载状态文件名应与文档区同轴：{name:?}"
+    );
+    assert!(
+        name.w <= STATUS_PAGE_MAX_WIDTH + 0.5,
+        "加载状态文件名应限制在内容栏内：{name:?}"
+    );
+    drop(release);
+
+    // 失败态：长文案限宽换行，整组内容与按钮保持居中。
+    let app = ReaderWorkspace::error("alpha.pdf", ERROR_MESSAGE);
+    let mut harness = Harness::with(Setup::new().size(1240, 820), app);
+    harness.frame();
+    for (role, name) in [
+        (Role::Heading, "无法打开文档"),
+        (Role::Label, "来源：alpha.pdf"),
+        (Role::Label, ERROR_MESSAGE),
+        (Role::Label, ERROR_NOTE),
+    ] {
+        let rect = harness.get(role, name).rect();
+        assert!(
+            (center_x(rect) - CENTER).abs() <= 0.5,
+            "失败状态“{name}”应与文档区同轴：{rect:?}"
+        );
+    }
+    let message = harness.get(Role::Label, ERROR_MESSAGE).rect();
+    assert!(
+        message.w <= STATUS_PAGE_MAX_WIDTH + 0.5,
+        "失败状态长文案应限宽换行：{message:?}"
+    );
+    let action = harness.get(Role::Button, "打开其他文档").rect();
+    assert!(
+        (center_x(action) - CENTER).abs() <= 0.5,
+        "失败状态主按钮应与文档区同轴：{action:?}"
+    );
+    assert!(
+        action.y > message.y + message.h,
+        "失败状态主按钮应在错误信息下方：{action:?} / {message:?}"
+    );
 }

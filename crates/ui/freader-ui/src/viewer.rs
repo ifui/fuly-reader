@@ -779,29 +779,34 @@ pub(crate) fn ui_viewer_document(ui: &mut Ui<'_>, viewer: &mut Viewer, source_la
     let restore_scroll = viewer.restore_scroll;
     let max_page_width = viewer.page_sizes.iter().map(|size| size.width as f32).fold(1.0, f32::max);
     let viewport_height = viewer.viewport_height;
-    let background = ui.theme().background;
+    let theme = ui.theme();
+    let background = theme.background;
     ui.column().w_fill().h_fill().gap(8).children(|ui| {
         let title = viewer.info.title.trim();
         if title.is_empty() || title == source_label {
             ui.text(format_args!(
                 "{source_label}  ·  {} 字节",
                 viewer.info.size_bytes
-            ));
+            ))
+            .text_sm()
+            .text_color(theme.muted_foreground);
         } else {
             ui.text(format_args!(
                 "{title}  ·  {source_label}  ·  {} 字节",
                 viewer.info.size_bytes
-            ));
+            ))
+            .text_sm()
+            .text_color(theme.muted_foreground);
         }
 
         if let Some(error) = &viewer.error {
-            ui.text(format_args!("渲染失败：{error}"));
+            ui.text(format_args!("渲染失败：{error}")).text_sm().text_color(theme.danger);
         }
         let loading = viewer.error.is_none()
             && (viewer.awaiting_layout
                 || viewer.tiles.iter().any(|tile| tile.needed && tile.bitmap.is_none()));
         if loading {
-            ui.text("正在准备页面…");
+            ui.text("正在准备页面…").text_sm().text_color(theme.muted_foreground);
         }
 
         let page_sizes = &viewer.page_sizes;
