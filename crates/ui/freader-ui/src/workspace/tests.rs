@@ -196,13 +196,25 @@ fn wait_ready(harness: &mut Harness<ReaderWorkspace>, id: u64) {
     });
 }
 
+fn expand_sidebar(harness: &mut Harness<ReaderWorkspace>) {
+    harness.click(Role::Button, "展开侧栏");
+    harness.frame();
+    assert!(harness.find(Role::Button, "收起侧栏").is_some());
+}
+
 #[test]
 fn empty_workspace_has_sidebar_and_no_opener_is_explicit() {
     let app = ReaderWorkspace::without_opener(SessionLog::disabled());
-    let harness = Harness::with(Setup::new().size(1240, 820), app);
+    let mut harness = Harness::with(Setup::new().size(1240, 820), app);
     assert!(harness.find(Role::Label, "没有打开的文档").is_some());
-    assert!(harness.find(Role::Heading, "开始阅读").is_some());
     assert!(harness.find(Role::Button, "打开文档").is_some());
+    assert!(harness.find(Role::Button, "展开侧栏").is_some());
+    assert!(harness.find(Role::Heading, "开始阅读").is_some());
+    assert!(harness.find(Role::Button, "上一页").is_none());
+    assert!(harness.find(Role::Label, "尚未打开文档").is_none());
+
+    expand_sidebar(&mut harness);
+    assert!(harness.find(Role::Heading, "开始阅读").is_some());
     assert!(harness.find(Role::Button, "上一页").is_some());
     assert!(harness.find(Role::Label, "尚未打开文档").is_some());
 
@@ -213,8 +225,8 @@ fn empty_workspace_has_sidebar_and_no_opener_is_explicit() {
             gated_opener(Arc::new(Gate::default())),
         ),
     );
-    assert!(with_opener.find(Role::Label, "Ctrl+O 打开文档").is_some());
     assert!(with_opener.find(Role::Label, "没有打开的文档").is_some());
+    assert!(with_opener.find(Role::Label, "Ctrl+O 打开文档").is_none());
 }
 
 #[test]
@@ -223,6 +235,7 @@ fn slow_open_keeps_window_responsive_then_navigation_acts_on_active_tab() {
     let app = ReaderWorkspace::new(SessionLog::disabled(), gated_opener(Arc::clone(&gate)));
     let mut harness = Harness::with(Setup::new().size(1240, 820), app);
     let release = ReleaseOnDrop(Arc::clone(&gate));
+    expand_sidebar(&mut harness);
 
     harness.app.open_path(Path::new("alpha.pdf"));
     harness.frame();
@@ -302,6 +315,7 @@ fn open_failure_stays_in_its_tab_and_other_tabs_remain_usable() {
     gate.release();
     let app = ReaderWorkspace::new(SessionLog::disabled(), gated_opener(Arc::clone(&gate)));
     let mut harness = Harness::with(Setup::new().size(1240, 820), app);
+    expand_sidebar(&mut harness);
 
     harness.app.open_path(Path::new("broken.pdf"));
     pump_until(&mut harness, "打开失败", |app| {

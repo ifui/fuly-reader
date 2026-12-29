@@ -11,14 +11,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use freader_core::engine::{DocEngine, DocInfo, DocSource, EngineKind, OpenOpts};
-use fui::{App, FileDialog, IconName, Options, Shortcut, Ui};
+use fui::{App, Color, FileDialog, IconName, Shortcut, Ui};
 
+use crate::appearance;
 use crate::session_log::SessionLog;
 use crate::viewer::{ReaderAction, ReaderApp, ReaderState, doc_error_kind};
 
 const OPEN_POLL_INTERVAL: Duration = Duration::from_millis(16);
-const SIDEBAR_WIDTH: f32 = 216.0;
-const HEADER_HEIGHT: f32 = 48.0;
+const SIDEBAR_WIDTH: f32 = 224.0;
+const SIDEBAR_COLLAPSED_WIDTH: f32 = 64.0;
+const SIDEBAR_HANDLE_WIDTH: f32 = 24.0;
+const HEADER_HEIGHT: f32 = 51.0;
 
 /// 后台构建一个尚未打开的文档引擎。
 ///
@@ -32,10 +35,13 @@ pub struct ReaderWorkspace {
     opener: Option<OpenDocument>,
     tabs: Vec<DocumentTab>,
     active: Option<u64>,
+    /// 最近一帧真正绘制的标签；用于在切回标签时恢复它自己的滚动位置。
+    shown_tab: Option<u64>,
     next_id: u64,
     open_tx: Sender<OpenReply>,
     open_rx: Receiver<OpenReply>,
     export: ExportState,
+    sidebar_expanded: bool,
 }
 
 struct DocumentTab {
@@ -99,10 +105,12 @@ impl ReaderWorkspace {
             opener: None,
             tabs: Vec::new(),
             active: None,
+            shown_tab: None,
             next_id: 1,
             open_tx,
             open_rx,
             export: ExportState::Idle,
+            sidebar_expanded: false,
         }
     }
 
@@ -387,29 +395,43 @@ impl ReaderWorkspace {
         };
     }
 
-    fn ui_top_bar(&mut self, ui: &mut Ui<'_>) {
+    fn ui_top_bar(&mut self, ui: &mut Ui<'_>, intent: &mut UiIntent) {
         let tabs = self.tab_labels();
         let mut selected = self.active.unwrap_or(0);
         let mut closed = None;
-        let accent = ui.theme().accent;
-        ui.row()
-            .w_fill()
-            .h(HEADER_HEIGHT)
-            .px(14)
-            .gap(10)
-            .items_center()
-            .bg_surface()
-            .bordered()
-            .children(|ui| {
-                ui.icon(IconName::Files).size(22).text_color(accent);
-                ui.text("fuly-reader").text_sm();
-                ui.vertical_separator();
-                if tabs.is_empty() {
-                    ui.text("没有打开的文档").text_sm().muted();
-                } else {
-                    ui.tabs(&mut selected, &tabs).line().closable(&mut closed);
-                }
-            });
+        let theme = ui.theme();
+        let can_open = self.opener.is_some();
+        ui.column().w_fill().children(|ui| {
+            ui.row()
+                .w_fill()
+                .h(HEADER_HEIGHT)
+                .px(16)
+                .gap(12)
+                .items_center()
+                .bg_surface()
+                .children(|ui| {
+                    ui.image(&appearance::brand_mark()).size(18, 18).alt("fuly-reader 折页 F 标志");
+                    ui.text("FULY-READER").text_sm().text_color(theme.foreground);
+                    if tabs.is_empty() {
+                        ui.text("没有打开的文档").text_sm().text_color(theme.muted_foreground);
+                    } else {
+                        ui.tabs(&mut selected, &tabs).quiet().closable(&mut closed);
+                    }
+                    if ui
+                        .button("打开文档 (Ctrl+O)")
+                        .icon(IconName::Plus)
+                        .ghost()
+                        .icon_only()
+                        .tooltip("打开文档 (Ctrl+O)")
+                        .disabled(!can_open)
+                        .clicked()
+                    {
+                        intent.open = true;
+                    }
+                    ui.spacer();
+                });
+            ui.row().w_fill().h(1.0).bg(theme.border);
+        });
         if let Some(closed) = closed {
             self.close_tab(closed);
         }
@@ -422,11 +444,17 @@ impl ReaderWorkspace {
 
     fn ui_sidebar(&mut self, ui: &mut Ui<'_>, intent: &mut UiIntent) {
         let theme = ui.theme();
+        let nav_track = if theme.is_dark() {
+            Color::hex(0x1c1c1c)
+        } else {
+            Color::hex(0xfafafa)
+        };
         let muted = theme.muted_foreground;
         let success = theme.success;
         let danger = theme.danger;
         let ready = self.active_reader().and_then(ReaderApp::status);
         let has_ready = ready.is_some();
+        let expanded = self.sidebar_expanded;
         let mut export_status = None;
         if let ExportState::Exported(path) = &self.export {
             export_status = Some(format!("日志已导出：{}", path.display()));
@@ -434,149 +462,194 @@ impl ReaderWorkspace {
             export_status = Some(message.clone());
         }
 
-        ui.column()
-            .w(SIDEBAR_WIDTH)
-            .h_fill()
-            .p(14)
-            .gap(8)
-            .bg_muted()
-            .bordered()
-            .children(|ui| {
-                ui.column().gap(2).children(|ui| {
-                    ui.title("fuly");
-                    ui.text("本地阅读工作区").text_sm().text_color(muted);
-                });
-                if ui
-                    .button("打开文档")
-                    .icon(IconName::FileOpen)
-                    .primary()
-                    .w_fill()
-                    .disabled(self.opener.is_none())
-                    .clicked()
-                {
-                    intent.open = true;
-                }
-                ui.text("Ctrl+O 打开文档").text_sm().muted();
-                ui.separator();
-
-                ui.text("页面").text_sm().text_color(muted);
-                ui.row().w_fill().gap(6).children(|ui| {
+        if !expanded {
+            ui.column()
+                .w(SIDEBAR_COLLAPSED_WIDTH)
+                .h_fill()
+                .py(14)
+                .gap(16)
+                .items_center()
+                .bg(nav_track)
+                .children(|ui| {
+                    ui.image(&appearance::brand_mark()).size(26, 26).alt("fuly-reader 折页 F 标志");
                     if ui
-                        .button("上一页")
-                        .icon(IconName::ChevronLeft)
-                        .outline()
-                        .w_fill()
-                        .disabled(!has_ready || ready.as_ref().is_some_and(|s| s.page <= 1))
-                        .clicked()
-                    {
-                        intent.action = Some(ReaderAction::Previous);
-                    }
-                    if ui
-                        .button("下一页")
-                        .icon_end(IconName::ChevronRight)
-                        .outline()
-                        .w_fill()
-                        .disabled(
-                            !has_ready || ready.as_ref().is_some_and(|s| s.page >= s.page_count),
-                        )
-                        .clicked()
-                    {
-                        intent.action = Some(ReaderAction::Next);
-                    }
-                });
-                ui.row().w_fill().gap(6).children(|ui| {
-                    if ui
-                        .button("首页")
+                        .button("打开文档")
+                        .icon(IconName::FileOpen)
                         .ghost()
-                        .w_fill()
-                        .disabled(!has_ready || ready.as_ref().is_some_and(|s| s.page <= 1))
+                        .icon_only()
+                        .tooltip("打开文档 (Ctrl+O)")
+                        .disabled(self.opener.is_none())
                         .clicked()
                     {
-                        intent.action = Some(ReaderAction::First);
+                        intent.open = true;
                     }
-                    if ui
-                        .button("末页")
-                        .ghost()
-                        .w_fill()
-                        .disabled(
-                            !has_ready || ready.as_ref().is_some_and(|s| s.page >= s.page_count),
-                        )
-                        .clicked()
-                    {
-                        intent.action = Some(ReaderAction::Last);
+                    if let Some(status) = &ready {
+                        ui.text(format!("{} / {}", status.page, status.page_count))
+                            .text_sm()
+                            .text_color(muted);
                     }
+                    ui.spacer();
                 });
-                ui.column().w_fill().p(10).gap(2).rounded_md().bordered().bg_surface().children(
-                    |ui| {
-                        if let Some(status) = &ready {
-                            ui.heading(format!("{} / {} 页", status.page, status.page_count));
-                            let state = if status.rendering {
-                                "正在准备页面"
-                            } else {
-                                "本页准备就绪"
-                            };
-                            ui.text(state).text_sm().text_color(muted);
-                        } else {
-                            ui.text("尚未打开文档").text_sm().text_color(muted);
-                        }
-                    },
-                );
+            return;
+        }
 
-                ui.separator();
-                ui.text("缩放").text_sm().text_color(muted);
-                ui.row().w_fill().gap(6).children(|ui| {
-                    if ui
-                        .button("缩小")
-                        .icon(IconName::ZoomOut)
-                        .outline()
-                        .w_fill()
-                        .disabled(
-                            !has_ready || ready.as_ref().is_some_and(|s| s.zoom_percent <= 25),
-                        )
-                        .clicked()
-                    {
-                        intent.action = Some(ReaderAction::ZoomOut);
-                    }
-                    if ui
-                        .button("放大")
-                        .icon(IconName::ZoomIn)
-                        .outline()
-                        .w_fill()
-                        .disabled(
-                            !has_ready || ready.as_ref().is_some_and(|s| s.zoom_percent >= 400),
-                        )
-                        .clicked()
-                    {
-                        intent.action = Some(ReaderAction::ZoomIn);
-                    }
-                });
-                if let Some(status) = &ready {
-                    ui.text(format!("缩放 {}%", status.zoom_percent)).text_sm().text_color(muted);
-                    if let Some(error) = &status.render_error {
-                        ui.text(format!("渲染失败：{error}")).text_sm().text_color(danger);
-                    }
-                }
-                ui.spacer();
-                ui.separator();
+        ui.column().w(SIDEBAR_WIDTH).h_fill().p(16).gap(8).bg(nav_track).children(|ui| {
+            ui.heading("阅读");
+            ui.text("本地阅读工作区").text_sm().text_color(muted);
+            if ui
+                .button("打开文档")
+                .icon(IconName::FileOpen)
+                .primary()
+                .w_fill()
+                .disabled(self.opener.is_none())
+                .clicked()
+            {
+                intent.open = true;
+            }
+            ui.text("Ctrl+O 打开文档").text_sm().muted();
+            ui.separator();
+
+            ui.text("页面").text_sm().text_color(muted);
+            ui.row().w_fill().gap(6).children(|ui| {
                 if ui
-                    .button("导出诊断日志")
-                    .icon(IconName::DownloadLine)
+                    .button("上一页")
+                    .icon(IconName::ChevronLeft)
                     .outline()
                     .w_fill()
+                    .disabled(!has_ready || ready.as_ref().is_some_and(|s| s.page <= 1))
                     .clicked()
                 {
-                    intent.export = true;
+                    intent.action = Some(ReaderAction::Previous);
                 }
-                if let Some(status) = export_status {
-                    let color = if matches!(self.export, ExportState::Failed(_)) {
-                        danger
-                    } else {
-                        success
-                    };
-                    ui.text(status).text_sm().text_color(color);
+                if ui
+                    .button("下一页")
+                    .icon_end(IconName::ChevronRight)
+                    .outline()
+                    .w_fill()
+                    .disabled(!has_ready || ready.as_ref().is_some_and(|s| s.page >= s.page_count))
+                    .clicked()
+                {
+                    intent.action = Some(ReaderAction::Next);
                 }
-                ui.text("本地读取 · 不修改原文件").text_sm().text_color(muted);
             });
+            ui.row().w_fill().gap(6).children(|ui| {
+                if ui
+                    .button("首页")
+                    .ghost()
+                    .w_fill()
+                    .disabled(!has_ready || ready.as_ref().is_some_and(|s| s.page <= 1))
+                    .clicked()
+                {
+                    intent.action = Some(ReaderAction::First);
+                }
+                if ui
+                    .button("末页")
+                    .ghost()
+                    .w_fill()
+                    .disabled(!has_ready || ready.as_ref().is_some_and(|s| s.page >= s.page_count))
+                    .clicked()
+                {
+                    intent.action = Some(ReaderAction::Last);
+                }
+            });
+            ui.column()
+                .w_fill()
+                .p(10)
+                .gap(2)
+                .rounded_md()
+                .bordered()
+                .bg_surface()
+                .children(|ui| {
+                    if let Some(status) = &ready {
+                        ui.heading(format!("{} / {} 页", status.page, status.page_count));
+                        let state = if status.rendering {
+                            "正在准备页面"
+                        } else {
+                            "本页准备就绪"
+                        };
+                        ui.text(state).text_sm().text_color(muted);
+                    } else {
+                        ui.text("尚未打开文档").text_sm().text_color(muted);
+                    }
+                });
+
+            ui.separator();
+            ui.text("缩放").text_sm().text_color(muted);
+            ui.row().w_fill().gap(6).children(|ui| {
+                if ui
+                    .button("缩小")
+                    .icon(IconName::ZoomOut)
+                    .outline()
+                    .w_fill()
+                    .disabled(!has_ready || ready.as_ref().is_some_and(|s| s.zoom_percent <= 25))
+                    .clicked()
+                {
+                    intent.action = Some(ReaderAction::ZoomOut);
+                }
+                if ui
+                    .button("放大")
+                    .icon(IconName::ZoomIn)
+                    .outline()
+                    .w_fill()
+                    .disabled(!has_ready || ready.as_ref().is_some_and(|s| s.zoom_percent >= 400))
+                    .clicked()
+                {
+                    intent.action = Some(ReaderAction::ZoomIn);
+                }
+            });
+            if let Some(status) = &ready {
+                ui.text(format!("缩放 {}%", status.zoom_percent)).text_sm().text_color(muted);
+                if let Some(error) = &status.render_error {
+                    ui.text(format!("渲染失败：{error}")).text_sm().text_color(danger);
+                }
+            }
+            ui.spacer();
+            ui.separator();
+            if ui
+                .button("导出诊断日志")
+                .icon(IconName::DownloadLine)
+                .outline()
+                .w_fill()
+                .clicked()
+            {
+                intent.export = true;
+            }
+            if let Some(status) = export_status {
+                let color = if matches!(self.export, ExportState::Failed(_)) {
+                    danger
+                } else {
+                    success
+                };
+                ui.text(status).text_sm().text_color(color);
+            }
+            ui.text("本地读取 · 不修改原文件").text_sm().text_color(muted);
+        });
+    }
+
+    /// 分割线本身与把手共用一个窄列；折叠状态只改变把手图标和提示。
+    fn ui_sidebar_divider(&mut self, ui: &mut Ui<'_>) {
+        let border = ui.theme().border;
+        let expanded = self.sidebar_expanded;
+        let mut toggle = false;
+        ui.stack()
+            .w(SIDEBAR_HANDLE_WIDTH)
+            .h_fill()
+            .items_center()
+            .justify_center()
+            .children(|ui| {
+                ui.column().w(1).h_fill().bg(border);
+                let (label, icon) = if expanded {
+                    ("收起侧栏", IconName::ChevronLeft)
+                } else {
+                    ("展开侧栏", IconName::ChevronRight)
+                };
+                if ui.button(label).icon(icon).ghost().icon_only().tiny().tooltip(label).clicked() {
+                    toggle = true;
+                }
+            });
+        if toggle {
+            self.sidebar_expanded = !self.sidebar_expanded;
+        }
     }
 
     fn ui_center(&mut self, ui: &mut Ui<'_>, intent: &mut UiIntent) {
@@ -586,6 +659,13 @@ impl ReaderWorkspace {
             self.ui_empty(ui);
             return;
         };
+        let active = self.tabs[index].id;
+        if self.shown_tab != Some(active) {
+            self.shown_tab = Some(active);
+            if let TabState::Document(reader) = &mut self.tabs[index].state {
+                reader.preserve_scroll_on_show();
+            }
+        }
 
         match &mut self.tabs[index].state {
             TabState::Loading => {
@@ -663,9 +743,10 @@ impl App for ReaderWorkspace {
             self.close_tab(active);
         }
 
-        self.ui_top_bar(ui);
+        self.ui_top_bar(ui, &mut intent);
         ui.row().w_fill().h_fill().gap(0).children(|ui| {
             self.ui_sidebar(ui, &mut intent);
+            self.ui_sidebar_divider(ui);
             self.ui_center(ui, &mut intent);
         });
 
@@ -754,7 +835,10 @@ fn display_name(path: &Path) -> String {
 ///
 /// 窗口创建、平台事件循环或绘制初始化失败时返回 [`fui::Error`]。
 pub fn run(app: ReaderWorkspace) -> Result<(), fui::Error> {
-    fui::run(Options::new("fuly-reader").size(1240, 820), app)
+    fui::run(
+        appearance::window_options("fuly-reader", 1240.0, 820.0),
+        app,
+    )
 }
 
 #[cfg(test)]

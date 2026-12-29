@@ -340,31 +340,23 @@ fn blocked_render_keeps_ui_responsive_and_stale_page_is_discarded() {
     assert!(harness.find(Role::Image, "PDF 第 1 页").is_none());
 
     gate.release();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let bitmap = loop {
-        harness.advance(Duration::from_millis(16));
-        let ready = match &harness.app.state {
-            ReaderState::Ready(viewer) => viewer.tiles.first().and_then(|tile| tile.bitmap.clone()),
-            ReaderState::Error { .. } => None,
-        };
-        if let Some(bitmap) = ready {
-            break bitmap;
-        }
-        assert!(Instant::now() < deadline, "等待第二页渲染结果超时");
-        thread::sleep(Duration::from_millis(1));
-    };
-    let ReaderState::Ready(viewer) = &harness.app.state else {
-        panic!("阅读器不应进入错误状态");
-    };
+    drop(release);
+    let _ = settle_visible(&mut harness);
+    let viewer = viewer_state(&harness);
     assert_eq!(viewer.page_index, 1);
     assert_eq!(viewer.pending, 0);
+    let bitmap = viewer
+        .tiles
+        .iter()
+        .filter(|tile| tile.request.page.0 == 1)
+        .find_map(|tile| tile.bitmap.clone())
+        .expect("第二页应保留已渲染的位图");
     assert_eq!(bitmap.size(), (300, 200));
     assert_eq!(
         &bitmap.rgba()[..4],
         &[0, 0, 255, 255],
         "第一页的过期结果覆盖了第二页"
     );
-    drop(release);
 }
 
 #[test]
@@ -411,10 +403,9 @@ fn interactions_are_logged_and_export_button_reports_path() {
     );
     assert!(exported_text.contains("event=zoom_change zoom_percent=125 trigger=zoom_in"));
     assert!(exported_text.contains("event=page_refresh trigger=zoom_change"));
-    assert!(
-        exported_text
-            .contains("event=page_refresh trigger=next_page page=2 pages=2 zoom_percent=125")
-    );
+    assert!(exported_text.contains(
+        "event=page_navigation trigger=next_page page=2 pages=2 zoom_percent=125 mode=continuous"
+    ));
     assert!(exported_text.contains("event=log_export_requested trigger=button"));
     assert!(
         !exported_text.contains("敏感文档名称.pdf"),

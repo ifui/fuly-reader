@@ -11,9 +11,9 @@ use freader_core::engine::{
 use freader_core::pipeline::{
     PipelineConfig, RenderPipeline, RenderPriority, RequestState, SharedTileRenderStatus,
 };
-use fui::{App, Bitmap, Key, Options, Scrollbar, Ui};
+use fui::{App, Bitmap, Key, Scrollbar, Ui};
 
-use crate::session_log::SessionLog;
+use crate::{appearance, session_log::SessionLog};
 
 #[cfg(test)]
 mod bench;
@@ -28,6 +28,8 @@ use tiles::{
 const ZOOM_STEP: u16 = 25;
 const MIN_ZOOM: u16 = 25;
 const MAX_ZOOM: u16 = 400;
+const PAGE_PADDING_Y: f32 = 24.0;
+const PAGE_GAP_Y: f32 = 24.0;
 const RENDER_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 /// freader 的单文档阅读窗口。
@@ -64,11 +66,24 @@ pub(crate) struct Viewer {
     page_index: usize,
     zoom: ZoomLevel,
     page_pixels: PageSize,
+    /// 当前缩放下所有页面的尺寸；纵向连续的布局高度完全由它们计算。
+    page_sizes: Vec<PageSize>,
+    /// 每页在滚动内容中的纵向起点（含顶部留白和前页间距）。
+    page_tops: Vec<f32>,
+    /// 仅把接近视口的页加入 `tiles`，不预先为整本文档构造 tile 元数据。
+    page_planned: Vec<bool>,
     tiles: Vec<TileView>,
     pending: usize,
     epoch: u64,
+    /// 上一帧滚动视口高度；末尾留同样多的空白，使最后一页也能滚到视口顶端。
+    viewport_height: f32,
     awaiting_layout: bool,
-    reset_scroll: bool,
+    /// 下一次布局后需要滚到的页；翻页、缩放和初始显示都只设置这个意图。
+    jump_to_page: Option<usize>,
+    /// 本标签上次离开时的滚动位置。FUI 的控件 id 在标签间共享，切回时需主动恢复。
+    scroll_x: f32,
+    scroll_y: f32,
+    restore_scroll: bool,
     error: Option<String>,
 }
 
@@ -171,11 +186,18 @@ impl ReaderApp {
             page_index: 0,
             zoom: initial_zoom,
             page_pixels: PageSize::ZERO,
+            page_sizes: Vec::new(),
+            page_tops: Vec::new(),
+            page_planned: Vec::new(),
             tiles: Vec::new(),
             pending: 0,
             epoch: 0,
+            viewport_height: 0.0,
             awaiting_layout: false,
-            reset_scroll: false,
+            jump_to_page: None,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            restore_scroll: false,
             error: None,
         };
         if viewer.info.page_count == 0 {
@@ -254,6 +276,13 @@ impl ReaderApp {
         }
         true
     }
+
+    /// 工作区切回这个标签时，恢复离开前由阅读视口报告的滚动位置。
+    pub(crate) fn preserve_scroll_on_show(&mut self) {
+        if let ReaderState::Ready(viewer) = &mut self.state {
+            viewer.restore_scroll = true;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -321,10 +350,13 @@ impl App for ReaderApp {
 impl Viewer {
     fn refresh(&mut self, trigger: &'static str) {
         self.page_pixels = PageSize::ZERO;
+        self.page_sizes.clear();
+        self.page_tops.clear();
+        self.page_planned.clear();
         self.tiles.clear();
         self.pending = 0;
         self.awaiting_layout = false;
-        self.reset_scroll = false;
+        self.jump_to_page = None;
         self.error = None;
         let Some(epoch) = self.epoch.checked_add(1) else {
             self.record_error("epoch_exhausted", "页面视图代数已耗尽，无法继续渲染。");
@@ -333,29 +365,29 @@ impl Viewer {
         self.epoch = epoch;
         self.pipeline.set_epoch(epoch);
         let zoom = self.zoom;
-        let size = self.engine.page_size(PageId(self.page_index), zoom);
+        let page_count = self.info.page_count;
+        let mut page_sizes = Vec::with_capacity(page_count);
+        for page in 0..page_count {
+            page_sizes.push(self.engine.page_size(PageId(page), zoom));
+        }
+        let mut page_tops = Vec::with_capacity(page_count);
+        let mut y = PAGE_PADDING_Y;
+        for size in &page_sizes {
+            page_tops.push(y);
+            y += size.height as f32 + PAGE_GAP_Y;
+        }
+        let size = page_sizes.get(self.page_index).copied().unwrap_or(PageSize::ZERO);
+        self.page_sizes = page_sizes;
+        self.page_tops = page_tops;
+        self.page_planned = vec![false; page_count];
         self.page_pixels = size;
         if size.width == 0 || size.height == 0 {
             self.record_error("invalid_page_size", "页面尺寸无效，无法渲染。");
             return;
         }
-
-        self.tiles = plan_tiles(size)
-            .into_iter()
-            .map(|rect| TileView {
-                request: TileRequest {
-                    page: PageId(self.page_index),
-                    zoom,
-                    rect,
-                    epoch,
-                },
-                bitmap: None,
-                needed: false,
-                inflight: false,
-            })
-            .collect();
+        self.plan_page_tiles(self.page_index);
         self.awaiting_layout = !self.tiles.is_empty();
-        self.reset_scroll = self.awaiting_layout;
+        self.jump_to_page = self.awaiting_layout.then_some(self.page_index);
         self.session.record(
             "page_refresh",
             &format!(
@@ -369,6 +401,31 @@ impl Viewer {
                 self.epoch
             ),
         );
+    }
+
+    fn plan_page_tiles(&mut self, page: usize) {
+        if page >= self.page_sizes.len() || self.page_planned[page] {
+            return;
+        }
+        self.page_planned[page] = true;
+        let size = self.page_sizes[page];
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let zoom = self.zoom;
+        let epoch = self.epoch;
+        let added = plan_tiles(size).into_iter().map(|rect| TileView {
+            request: TileRequest {
+                page: PageId(page),
+                zoom,
+                rect,
+                epoch,
+            },
+            bitmap: None,
+            needed: false,
+            inflight: false,
+        });
+        self.tiles.extend(added);
     }
 
     fn poll_results(&mut self) {
@@ -422,14 +479,62 @@ impl Viewer {
         horizontal: fui::ScrollMetrics,
         vertical: fui::ScrollMetrics,
     ) -> bool {
-        let mut changed = false;
+        let mut changed = vertical.viewport != self.viewport_height;
+        self.viewport_height = vertical.viewport;
+        if self.page_sizes.is_empty() {
+            return changed;
+        }
         let mut request_error: Option<(&'static str, &'static str)> = None;
+        let prefetch_top = vertical.offset - tiles::TILE_PREFETCH_MARGIN;
+        let prefetch_bottom = vertical.offset + vertical.viewport + tiles::TILE_PREFETCH_MARGIN;
+        for page in 0..self.page_sizes.len() {
+            let size = self.page_sizes[page];
+            let height = size.height as f32;
+            if height <= 0.0 {
+                continue;
+            }
+            let top = self.page_tops[page];
+            if top + height > prefetch_top && top < prefetch_bottom {
+                self.plan_page_tiles(page);
+            }
+        }
+        // 当前页取视口里最靠上的页；翻到某页顶端时该页即为当前页。
+        // 这样一屏内可有下一页的上半部分，而“下一页”仍从顶边所在页推进。
+        let anchor = (0..self.page_sizes.len())
+            .find(|&page| {
+                let height = self.page_sizes[page].height as f32;
+                self.page_tops[page] + height > vertical.offset
+            })
+            .unwrap_or(self.page_index);
+        if anchor != self.page_index {
+            self.page_index = anchor;
+            self.page_pixels = self.page_sizes[anchor];
+            self.session.record(
+                "page_anchor",
+                &format!(
+                    "page={} pages={} zoom_percent={}",
+                    self.page_index + 1,
+                    self.info.page_count,
+                    self.zoom.percent()
+                ),
+            );
+        }
+        let content_width = horizontal
+            .extent
+            .max(horizontal.viewport)
+            .max(self.page_sizes.iter().map(|size| size.width as f32).fold(0.0, f32::max));
         for index in 0..self.tiles.len() {
             let request = self.tiles[index].request;
+            let page = request.page.0;
+            let Some(size) = self.page_sizes.get(page) else {
+                continue;
+            };
+            let page_left = ((content_width - size.width as f32) * 0.5).max(0.0);
+            let page_top = self.page_tops.get(page).copied().unwrap_or(0.0);
             let needed = tile_in_view(
                 request.rect,
-                horizontal.offset,
-                vertical.offset,
+                horizontal.offset - page_left,
+                vertical.offset - page_top,
                 horizontal.viewport,
                 vertical.viewport,
             );
@@ -493,32 +598,48 @@ impl Viewer {
         }
     }
 
+    fn navigate_to(&mut self, page: usize, trigger: &'static str) {
+        if page >= self.info.page_count || page == self.page_index {
+            return;
+        }
+        self.page_index = page;
+        self.page_pixels = self.page_sizes.get(page).copied().unwrap_or(PageSize::ZERO);
+        self.plan_page_tiles(page);
+        self.jump_to_page = Some(page);
+        self.awaiting_layout = true;
+        self.session.record(
+            "page_navigation",
+            &format!(
+                "trigger={trigger} page={} pages={} zoom_percent={} mode=continuous",
+                page + 1,
+                self.info.page_count,
+                self.zoom.percent()
+            ),
+        );
+    }
+
     fn previous_page(&mut self) {
         if self.page_index > 0 {
-            self.page_index -= 1;
-            self.refresh("previous_page");
+            self.navigate_to(self.page_index - 1, "previous_page");
         }
     }
 
     fn next_page(&mut self) {
         if self.page_index + 1 < self.info.page_count {
-            self.page_index += 1;
-            self.refresh("next_page");
+            self.navigate_to(self.page_index + 1, "next_page");
         }
     }
 
     fn first_page(&mut self) {
         if self.page_index != 0 {
-            self.page_index = 0;
-            self.refresh("first_page");
+            self.navigate_to(0, "first_page");
         }
     }
 
     fn last_page(&mut self) {
         let last = self.info.page_count.saturating_sub(1);
         if self.page_index != last {
-            self.page_index = last;
-            self.refresh("last_page");
+            self.navigate_to(last, "last_page");
         }
     }
 
@@ -654,6 +775,11 @@ fn ui_viewer(
 /// 工作区把导航操作放在左侧栏，因此直接复用这一部分，避免复制页面渲染路径。
 pub(crate) fn ui_viewer_document(ui: &mut Ui<'_>, viewer: &mut Viewer, source_label: &str) {
     let mut redraw = false;
+    let jump_to_page = viewer.jump_to_page.take();
+    let restore_scroll = viewer.restore_scroll;
+    let max_page_width = viewer.page_sizes.iter().map(|size| size.width as f32).fold(1.0, f32::max);
+    let viewport_height = viewer.viewport_height;
+    let background = ui.theme().background;
     ui.column().w_fill().h_fill().gap(8).children(|ui| {
         let title = viewer.info.title.trim();
         if title.is_empty() || title == source_label {
@@ -678,48 +804,96 @@ pub(crate) fn ui_viewer_document(ui: &mut Ui<'_>, viewer: &mut Viewer, source_la
             ui.text("正在准备页面…");
         }
 
-        let reset_scroll = std::mem::take(&mut viewer.reset_scroll);
+        let page_sizes = &viewer.page_sizes;
+        let tiles = &viewer.tiles;
         let (_, area) = ui
             .scroll()
             .both_axes()
             .w_fill()
             .h_fill()
+            .bg(background)
             .scrollbar(Scrollbar::Scroll)
             .children_with_response(|ui| {
-                let columns = tile_columns(viewer.page_pixels);
-                if columns == 0 {
-                    return;
-                }
-                for row in viewer.tiles.chunks(columns) {
-                    ui.row().gap(0).children(|ui| {
-                        for tile in row {
-                            let width = tile.request.rect.w;
-                            let height = tile.request.rect.h;
-                            if let Some(bitmap) = &tile.bitmap {
-                                ui.image(bitmap)
-                                    .size(width, height)
-                                    .alt(format_args!("PDF 第 {} 页", viewer.page_index + 1));
-                            } else {
-                                ui.canvas(width, height).paint(|painter| {
-                                    let color = painter.theme().secondary;
-                                    painter.rect(
-                                        fui::Rect::new(0.0, 0.0, width as f32, height as f32),
-                                        color,
-                                    );
-                                });
+                ui.column()
+                    .w_fill()
+                    .min_w(max_page_width)
+                    .py(PAGE_PADDING_Y)
+                    .gap(PAGE_GAP_Y)
+                    .items_center()
+                    .children(|ui| {
+                        for (page, size) in page_sizes.iter().enumerate() {
+                            let width = size.width as f32;
+                            let height = size.height as f32;
+                            if width <= 0.0 || height <= 0.0 {
+                                continue;
                             }
+                            let columns = tile_columns(*size);
+                            let page_tiles: Vec<&TileView> =
+                                tiles.iter().filter(|tile| tile.request.page.0 == page).collect();
+                            ui.column().w(width).h(height).gap(0).bg_surface().bordered().children(
+                                |ui| {
+                                    if page_tiles.is_empty() {
+                                        ui.canvas(width, height).paint(|painter| {
+                                            let color = painter.theme().surface;
+                                            painter.rect(
+                                                fui::Rect::new(0.0, 0.0, width, height),
+                                                color,
+                                            );
+                                        });
+                                        return;
+                                    }
+                                    for row in page_tiles.chunks(columns) {
+                                        ui.row().gap(0).children(|ui| {
+                                            for tile in row {
+                                                let width = tile.request.rect.w;
+                                                let height = tile.request.rect.h;
+                                                if let Some(bitmap) = &tile.bitmap {
+                                                    ui.image(bitmap).size(width, height).alt(
+                                                        format_args!("PDF 第 {} 页", page + 1),
+                                                    );
+                                                } else {
+                                                    ui.canvas(width, height).paint(|painter| {
+                                                        let color = painter.theme().surface;
+                                                        painter.rect(
+                                                            fui::Rect::new(
+                                                                0.0,
+                                                                0.0,
+                                                                width as f32,
+                                                                height as f32,
+                                                            ),
+                                                            color,
+                                                        );
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    }
+                                },
+                            );
+                        }
+                        if viewport_height > 0.0 {
+                            ui.column().w(1.0).h(viewport_height);
                         }
                     });
-                }
             });
-        if reset_scroll {
-            ui.set_scroll_offset(&area, 0.0);
+        if let Some(page) = jump_to_page {
+            let y = viewer.page_tops.get(page).copied().unwrap_or(0.0);
+            ui.set_scroll_offset(&area, y);
             ui.set_scroll_offset_x(&area, 0.0);
+            viewer.restore_scroll = false;
+            viewer.awaiting_layout = true;
+            redraw = true;
+        } else if restore_scroll {
+            ui.set_scroll_offset(&area, viewer.scroll_y);
+            ui.set_scroll_offset_x(&area, viewer.scroll_x);
+            viewer.restore_scroll = false;
             viewer.awaiting_layout = true;
             redraw = true;
         } else if let (Some(horizontal), Some(vertical)) =
             (ui.scroll_metrics_x(&area), ui.scroll_metrics(&area))
         {
+            viewer.scroll_x = horizontal.offset;
+            viewer.scroll_y = vertical.offset;
             viewer.awaiting_layout = false;
             redraw = viewer.schedule_visible(horizontal, vertical);
         } else {
@@ -740,5 +914,8 @@ pub(crate) fn ui_viewer_document(ui: &mut Ui<'_>, viewer: &mut Viewer, source_la
 ///
 /// 窗口创建、平台事件循环或绘制初始化失败时返回 [`fui::Error`]。
 pub fn run(app: ReaderApp) -> Result<(), fui::Error> {
-    fui::run(Options::new("fuly-reader").size(1100, 820), app)
+    fui::run(
+        appearance::window_options("fuly-reader", 1100.0, 820.0),
+        app,
+    )
 }

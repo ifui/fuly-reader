@@ -43,17 +43,27 @@ fn fixture_path() -> PathBuf {
         .join("../../engines/freader-pdf/tests/fixtures/two_pages.pdf")
 }
 
-fn wait_for_tiles(harness: &mut Harness<ReaderApp>, count: usize) {
+fn wait_for_tiles(
+    harness: &mut Harness<ReaderApp>,
+    count: usize,
+    accept: impl Fn(Rect) -> bool,
+) -> Vec<Rect> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         harness.advance(Duration::from_millis(16));
-        if harness.all(Role::Image).len() == count {
-            return;
+        let shown = harness
+            .all(Role::Image)
+            .iter()
+            .map(|element| element.rect())
+            .filter(|rect| accept(*rect))
+            .collect::<Vec<_>>();
+        if shown.len() >= count {
+            return shown;
         }
         assert!(
             Instant::now() < deadline,
-            "等待 PDFium 异步 tile 超时：期望 {count} 个，实际 {} 个",
-            harness.all(Role::Image).len()
+            "等待 PDFium 异步 tile 超时：期望至少 {count} 个，实际 {} 个",
+            shown.len()
         );
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -118,7 +128,8 @@ fn pdfium_pages_are_rendered_as_async_tiles_at_max_zoom() {
         )
         .expect("基准引擎应能打开同一份 PDF");
 
-    wait_for_tiles(&mut harness, 1);
+    // 连续纵向滚动页同时展示后面的页；这里只确认首屏已有真实 PDFium tile。
+    wait_for_tiles(&mut harness, 1, |_| true);
     assert!(harness.find(Role::Label, "1 / 2 页").is_some());
     assert!(harness.find(Role::Label, "缩放 100%").is_some());
 
@@ -126,12 +137,8 @@ fn pdfium_pages_are_rendered_as_async_tiles_at_max_zoom() {
         harness.click(Role::Button, "放大");
     }
     assert!(harness.find(Role::Label, "缩放 400%").is_some());
-    wait_for_tiles(&mut harness, 2);
-    let mut first_page = harness
-        .all(Role::Image)
-        .iter()
-        .map(|element| element.rect())
-        .collect::<Vec<_>>();
+    // 第一页 400% 是 800×480；第二页仍在其下方预取/视口内，不能按全窗口图片总数断言。
+    let mut first_page = wait_for_tiles(&mut harness, 2, |rect| rect.h == 480.0);
     first_page.sort_by(|left, right| left.x.total_cmp(&right.x));
     assert_eq!((first_page[0].w, first_page[0].h), (512.0, 480.0));
     assert_eq!((first_page[1].w, first_page[1].h), (288.0, 480.0));
@@ -167,12 +174,8 @@ fn pdfium_pages_are_rendered_as_async_tiles_at_max_zoom() {
 
     harness.click(Role::Button, "下一页");
     assert!(harness.find(Role::Label, "2 / 2 页").is_some());
-    wait_for_tiles(&mut harness, 2);
-    let mut second_page = harness
-        .all(Role::Image)
-        .iter()
-        .map(|element| element.rect())
-        .collect::<Vec<_>>();
+    // 翻到第二页后，上一个页面可能仍在 512px 预取边距内；按第二页的 480px 列宽筛选。
+    let mut second_page = wait_for_tiles(&mut harness, 2, |rect| rect.w == 480.0);
     second_page.sort_by(|left, right| left.y.total_cmp(&right.y));
     assert_eq!((second_page[0].w, second_page[0].h), (480.0, 512.0));
     assert_eq!((second_page[1].w, second_page[1].h), (480.0, 288.0));

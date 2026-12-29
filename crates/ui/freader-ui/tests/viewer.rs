@@ -30,14 +30,28 @@ fn wait_for_image(harness: &mut Harness<ReaderApp>, name: &str) {
     }
 }
 
-fn wait_for_image_count(harness: &mut Harness<ReaderApp>, count: usize) {
+fn wait_for_named_image_rects(
+    harness: &mut Harness<ReaderApp>,
+    name: &str,
+    count: usize,
+) -> Vec<fui::Rect> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         harness.advance(Duration::from_millis(16));
-        if harness.all(Role::Image).len() == count {
-            return;
+        let tiles = harness
+            .all(Role::Image)
+            .iter()
+            .filter(|element| element.name() == Some(name))
+            .map(|element| element.rect())
+            .collect::<Vec<_>>();
+        if tiles.len() >= count {
+            return tiles;
         }
-        assert!(Instant::now() < deadline, "等待 {count} 个页面 tile 超时");
+        assert!(
+            Instant::now() < deadline,
+            "等待 {name} 的 {count} 个页面 tile 超时，实际 {} 个",
+            tiles.len()
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -173,13 +187,9 @@ fn zoom_above_tile_size_composes_adjacent_bitmaps() {
         harness.click(Role::Button, "放大");
     }
     assert!(harness.find(Role::Label, "缩放 175%").is_some());
-    wait_for_image_count(&mut harness, 2);
+    // 连续滚动会同时预取并渲染后续页，必须按页的可访问名称筛选。
+    let mut tiles = wait_for_named_image_rects(&mut harness, "PDF 第 1 页", 2);
 
-    let mut tiles = harness
-        .all(Role::Image)
-        .iter()
-        .map(|element| element.rect())
-        .collect::<Vec<_>>();
     tiles.sort_by(|left, right| left.x.total_cmp(&right.x));
     assert_eq!(tiles.len(), 2);
     assert_eq!((tiles[0].w, tiles[0].h), (512.0, 315.0));
@@ -187,11 +197,17 @@ fn zoom_above_tile_size_composes_adjacent_bitmaps() {
     assert_eq!(tiles[0].x + tiles[0].w, tiles[1].x);
     assert_eq!(tiles[0].y, tiles[1].y);
 
-    // 翻到下一页时旧 epoch 的 tile 不能继续显示。
+    // 连续滚动下翻到下一页会把该页滚到顶部，上一页仍可能在预取区内，不能统计全窗口图片数。
     harness.click(Role::Button, "下一页");
     assert!(harness.find(Role::Label, "2 / 2 页").is_some());
-    assert_eq!(harness.all(Role::Image).len(), 0);
-    wait_for_image_count(&mut harness, 2);
+    let mut second = wait_for_named_image_rects(&mut harness, "PDF 第 2 页", 2);
+    second.sort_by(|left, right| left.x.total_cmp(&right.x));
+    assert_eq!(
+        second.iter().map(|rect| (rect.w, rect.h)).collect::<Vec<_>>(),
+        vec![(512.0, 315.0), (48.0, 315.0)]
+    );
+    assert_eq!(second[0].x + second[0].w, second[1].x);
+    assert_eq!(second[0].y, second[1].y);
 }
 
 static NEXT_LOG_TEST: AtomicU64 = AtomicU64::new(0);
