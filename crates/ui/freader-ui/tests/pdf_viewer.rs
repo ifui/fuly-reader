@@ -17,7 +17,12 @@ use fui_test::{Harness, Role, Setup};
 fn runtime_library() -> Option<PathBuf> {
     if let Some(value) = std::env::var_os("FREADER_PDFIUM_PATH") {
         let path = PathBuf::from(value);
-        return path.is_file().then_some(path);
+        assert!(
+            path.is_file(),
+            "FREADER_PDFIUM_PATH 指向的文件不存在：{}",
+            path.display()
+        );
+        return Some(path);
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for relative in [

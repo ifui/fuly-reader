@@ -1,2 +1,144 @@
-# fuly-reader 的持续集成矩阵在 T8（三平台 CI）接入。
-# 当前文件仅为 T0 骨架占位，不声明尚未验证的工作流任务。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FUI_COMMIT: 51caf83f2bfb9165e0cf4e46357a7a737e5b1d35
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: reader
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ifui/fui
+          ref: ${{ env.FUI_COMMIT }}
+          path: fui
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: rustfmt
+        working-directory: reader
+        run: cargo fmt --all --check
+
+  msrv:
+    name: rust-1.89-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: reader
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ifui/fui
+          ref: ${{ env.FUI_COMMIT }}
+          path: fui
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.89
+      - name: 最低支持 Rust 版本检查
+        working-directory: reader
+        run: cargo check --workspace --all-features --locked
+
+  pdfium-matrix:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            platform: win-x64
+            library: bin/pdfium.dll
+            exe: freader.exe
+          - name: linux-x64
+            os: ubuntu-24.04
+            platform: linux-x64
+            library: lib/libpdfium.so
+            exe: freader
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            platform: linux-arm64
+            library: lib/libpdfium.so
+            exe: freader
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: reader
+          persist-credentials: false
+      # 检出到工作区根目录，使 reader 的 ../fui 路径依赖成立。
+      - uses: actions/checkout@v7
+        with:
+          repository: ifui/fui
+          ref: ${{ env.FUI_COMMIT }}
+          path: fui
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安装 Linux 字体与测试依赖
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji dbus python3-dbus python3-gi
+      - name: 下载并校验 PDFium 运行时
+        working-directory: reader
+        run: python scripts/fetch-pdfium.py --platform ${{ matrix.platform }}
+      # Git Bash 的 test -s 不接受 Windows 盘符路径，按 runner 选择路径工具。
+      - name: 确认 PDFium 运行时文件存在（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $runtime = Join-Path $env:GITHUB_WORKSPACE "reader/target/pdfium-runtime/${{ matrix.platform }}/${{ matrix.library }}"
+          if (-not (Test-Path -LiteralPath $runtime -PathType Leaf)) { throw "PDFium 运行库不存在：$runtime" }
+          if ((Get-Item -LiteralPath $runtime).Length -le 0) { throw "PDFium 运行库为空：$runtime" }
+          Add-Content -Path $env:GITHUB_ENV -Value "FREADER_PDFIUM_PATH=$runtime" -Encoding utf8
+      - name: 确认 PDFium 运行时文件存在（Linux）
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          FREADER_PDFIUM_PATH: ${{ github.workspace }}/reader/target/pdfium-runtime/${{ matrix.platform }}/${{ matrix.library }}
+        run: test -s "$FREADER_PDFIUM_PATH" && echo "FREADER_PDFIUM_PATH=$FREADER_PDFIUM_PATH" >> "$GITHUB_ENV"
+      - name: clippy（警告即失败）
+        working-directory: reader
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: 测试（配置真实 PDFium，不以跳过充当通过）
+        working-directory: reader
+        run: cargo test --workspace --all-features --locked
+      - name: rustdoc（警告即失败）
+        working-directory: reader
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --all-features --no-deps --locked
+      - name: release 构建
+        working-directory: reader
+        run: cargo build --release -p freader-app --locked
+      - name: 上传可执行文件（仅供构建验收，不是分发包）
+        uses: actions/upload-artifact@v4
+        with:
+          name: freader-${{ matrix.name }}-build
+          path: reader/target/release/${{ matrix.exe }}
+          if-no-files-found: error

@@ -18,6 +18,9 @@ use freader_pdf::{PdfiumEngine, PdfiumFactory};
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn fixture_path() -> PathBuf {
+    if let Some(value) = std::env::var_os("FREADER_TEST_PDF") {
+        return PathBuf::from(value);
+    }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
@@ -27,7 +30,12 @@ fn fixture_path() -> PathBuf {
 fn runtime_library() -> Option<PathBuf> {
     if let Some(value) = std::env::var_os("FREADER_PDFIUM_PATH") {
         let path = PathBuf::from(value);
-        return path.is_file().then_some(path);
+        assert!(
+            path.is_file(),
+            "FREADER_PDFIUM_PATH 指向的文件不存在：{}",
+            path.display()
+        );
+        return Some(path);
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for relative in [

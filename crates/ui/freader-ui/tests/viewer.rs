@@ -1,6 +1,8 @@
 //! PDF 阅读窗口的交互与错误状态测试。
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use freader_core::engine::{
@@ -8,7 +10,7 @@ use freader_core::engine::{
     PageId, PageSize, SearchHit, SearchOpts, TileRequest, ZoomLevel,
 };
 use freader_core::mock::MockEngine;
-use freader_ui::ReaderApp;
+use freader_ui::{ReaderApp, SessionLog};
 use fui::Key;
 use fui_test::{Harness, Role, Setup};
 
@@ -190,4 +192,57 @@ fn zoom_above_tile_size_composes_adjacent_bitmaps() {
     assert!(harness.find(Role::Label, "2 / 2 页").is_some());
     assert_eq!(harness.all(Role::Image).len(), 0);
     wait_for_image_count(&mut harness, 2);
+}
+
+static NEXT_LOG_TEST: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "freader-ui-error-log-{}-{}-{name}",
+            std::process::id(),
+            NEXT_LOG_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("创建错误窗口日志测试目录");
+        Self { path }
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn error_window_exports_open_failure_log() {
+    let directory = TestDir::new("open-failure");
+    let log = SessionLog::start_in(&directory.path);
+    let app = ReaderApp::load_with_log(
+        Box::new(FailingOpen),
+        Path::new("敏感错误文档.pdf"),
+        log.clone(),
+    );
+    let mut harness = Harness::with(Setup::new().size(1000, 700), app);
+    assert!(harness.find(Role::Heading, "无法打开文档").is_some());
+    harness.click(Role::Button, "导出日志");
+
+    let exported = fs::read_dir(&directory.path)
+        .expect("列出错误窗口日志目录")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().ends_with("-export.log"))
+        .expect("错误窗口也应能一键导出日志");
+    let expected = format!("日志已导出：{}", exported.display());
+    assert!(harness.find(Role::Label, &expected).is_some());
+    let text = fs::read_to_string(&exported).expect("读取错误窗口导出日志");
+    assert!(text.contains("event=engine_open result=failed kind=pdf error_kind=format"));
+    assert!(text.contains("event=log_export_requested trigger=button"));
+    assert!(!text.contains("敏感错误文档.pdf"));
+    assert!(!text.contains("模拟损坏 PDF"));
+    log.finish("window_closed");
 }

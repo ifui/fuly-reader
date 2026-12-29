@@ -1,6 +1,9 @@
 //! 异步渲染接入的阻塞与过期结果测试。
 
+use std::fs;
 use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,7 +14,33 @@ use freader_core::engine::{
 };
 use fui_test::{Harness, Role, Setup};
 
+use crate::session_log::SessionLog;
+
 use super::*;
+
+static NEXT_LOG_TEST: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "freader-ui-log-{}-{}-{name}",
+            std::process::id(),
+            NEXT_LOG_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("创建 UI 日志测试目录");
+        Self { path }
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 #[derive(Default)]
 struct GateState {
@@ -336,4 +365,73 @@ fn blocked_render_keeps_ui_responsive_and_stale_page_is_discarded() {
         "第一页的过期结果覆盖了第二页"
     );
     drop(release);
+}
+
+#[test]
+fn interactions_are_logged_and_export_button_reports_path() {
+    let directory = TestDir::new("session-export");
+    let log_dir = directory.path.join("日志 目录");
+    let log = SessionLog::start_in(&log_dir);
+    let gate = Arc::new(Gate::default());
+    gate.release();
+    let app = ReaderApp::load_with_log(
+        Box::new(BlockingEngine { gate }),
+        Path::new("敏感文档名称.pdf"),
+        log.clone(),
+    );
+    let mut harness = Harness::with(Setup::new().size(1000, 700), app);
+    let _ = settle_visible(&mut harness);
+
+    harness.click(Role::Button, "放大");
+    let _ = settle_visible(&mut harness);
+    harness.click(Role::Button, "下一页");
+    let _ = settle_visible(&mut harness);
+    let viewer = viewer_state(&harness);
+    assert_eq!(viewer.page_index, 1);
+    assert_eq!(viewer.zoom.percent(), 125);
+
+    harness.click(Role::Button, "导出日志");
+    let exported = fs::read_dir(&log_dir)
+        .expect("列出日志目录")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().ends_with("-export.log"))
+        .expect("点击导出后应生成独立快照");
+    let expected_status = format!("日志已导出：{}", exported.display());
+    assert!(
+        harness.find(Role::Label, &expected_status).is_some(),
+        "界面应显示导出文件完整路径"
+    );
+    let exported_text = fs::read_to_string(&exported).expect("读取导出的日志");
+    assert!(exported_text.contains("event=engine_open result=ok kind=pdf pages=2 size_bytes=0"));
+    assert!(exported_text.contains("event=render_pipeline result=ok workers=1"));
+    assert!(
+        exported_text
+            .contains("event=page_refresh trigger=initial page=1 pages=2 zoom_percent=100")
+    );
+    assert!(exported_text.contains("event=zoom_change zoom_percent=125 trigger=zoom_in"));
+    assert!(exported_text.contains("event=page_refresh trigger=zoom_change"));
+    assert!(
+        exported_text
+            .contains("event=page_refresh trigger=next_page page=2 pages=2 zoom_percent=125")
+    );
+    assert!(exported_text.contains("event=log_export_requested trigger=button"));
+    assert!(
+        !exported_text.contains("敏感文档名称.pdf"),
+        "日志不应泄露来源路径"
+    );
+
+    {
+        let ReaderState::Ready(viewer) = &mut harness.app.state else {
+            panic!("阅读器不应进入错误状态");
+        };
+        viewer.record_error("synthetic_failure", "带有敏感细节的模拟渲染错误");
+    }
+    log.finish("window_closed");
+    let session_text =
+        fs::read_to_string(log.session_path().expect("自动日志路径")).expect("读取会话日志");
+    assert!(session_text.contains("event=render_error stage=view code=synthetic_failure"));
+    assert!(session_text.contains("event=log_export_saved bytes="));
+    assert!(session_text.contains("event=session_end reason=window_closed"));
+    assert!(!session_text.contains("带有敏感细节的模拟渲染错误"));
 }

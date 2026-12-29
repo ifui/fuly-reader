@@ -1,16 +1,19 @@
 //! 最小 PDF 阅读界面：工具栏、翻页、缩放和异步 tile 页面视图。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use freader_core::engine::{
-    DocEngine, DocInfo, DocSource, EngineKind, OpenOpts, PageId, PageSize, TileRequest, ZoomLevel,
+    DocEngine, DocError, DocInfo, DocSource, EngineKind, OpenOpts, PageId, PageSize, TileRequest,
+    ZoomLevel,
 };
 use freader_core::pipeline::{
     PipelineConfig, RenderPipeline, RenderPriority, RequestState, TileRenderStatus,
 };
 use fui::{App, Bitmap, Key, Options, Scrollbar, Ui};
+
+use crate::session_log::SessionLog;
 
 #[cfg(test)]
 mod bench;
@@ -32,6 +35,8 @@ const RENDER_POLL_INTERVAL: Duration = Duration::from_millis(16);
 pub struct ReaderApp {
     source_label: Arc<str>,
     state: ReaderState,
+    session: SessionLog,
+    export_state: LogExportState,
 }
 
 enum ReaderState {
@@ -39,10 +44,17 @@ enum ReaderState {
     Error { title: String, message: String },
 }
 
+enum LogExportState {
+    Idle,
+    Exported(PathBuf),
+    Failed(String),
+}
+
 /// 已打开的文档视图状态。
 struct Viewer {
     engine: Arc<dyn DocEngine>,
     pipeline: RenderPipeline,
+    session: SessionLog,
     info: DocInfo,
     page_index: usize,
     zoom: ZoomLevel,
@@ -67,27 +79,62 @@ impl ReaderApp {
     ///
     /// 打开或创建渲染管线失败不会 panic；窗口会显示来源路径和错误文本。
     /// 传入的引擎须为 `PDFium` 引擎或遵循同一契约、页尺寸在请求缩放范围内有效的引擎。
-    pub fn load(mut engine: Box<dyn DocEngine>, source: &Path) -> Self {
+    pub fn load(engine: Box<dyn DocEngine>, source: &Path) -> Self {
+        Self::load_with_log(engine, source, SessionLog::disabled())
+    }
+
+    /// 使用已构建的引擎打开本地文档，并把打开、渲染与交互事件写入会话日志。
+    ///
+    /// 除日志由调用方提供外，行为与 [`ReaderApp::load`] 一致。主程序应在创建阅读窗口前
+    /// 传入 [`SessionLog::start_default`] 得到的句柄，以记录完整会话。
+    pub fn load_with_log(
+        mut engine: Box<dyn DocEngine>,
+        source: &Path,
+        session: SessionLog,
+    ) -> Self {
         let source_label = source.display().to_string();
         let doc_source = DocSource::File(source.to_path_buf());
+        let kind = engine.kind();
         let mut progress = |_| {};
         match engine.open(&doc_source, &OpenOpts::default(), &mut progress) {
             Ok(info) => {
+                session.record(
+                    "engine_open",
+                    &format!(
+                        "result=ok kind={} pages={} size_bytes={}",
+                        kind.as_str(),
+                        info.page_count,
+                        info.size_bytes
+                    ),
+                );
                 let engine: Arc<dyn DocEngine> = Arc::from(engine);
                 let factory = SharedEngineWorkerFactory::new(Arc::clone(&engine));
                 let pipeline =
                     match RenderPipeline::new(pipeline_config(engine.kind()), Arc::new(factory)) {
-                        Ok(pipeline) => pipeline,
+                        Ok(pipeline) => {
+                            session.record(
+                                "render_pipeline",
+                                &format!("result=ok workers={}", pipeline.worker_count()),
+                            );
+                            pipeline
+                        }
                         Err(error) => {
-                            return Self::error(source_label, format!("无法启动渲染管线：{error}"));
+                            session.record("render_pipeline", "result=failed");
+                            return Self::error_with_log(
+                                source_label,
+                                format!("无法启动渲染管线：{error}"),
+                                session,
+                            );
                         }
                     };
                 let Some(initial_zoom) = ZoomLevel::from_percent(ZoomLevel::DEFAULT_PERCENT) else {
-                    return Self::error(source_label, "默认缩放值超出支持范围。");
+                    session.record("render_error", "stage=document code=invalid_default_zoom");
+                    return Self::error_with_log(source_label, "默认缩放值超出支持范围。", session);
                 };
                 let mut viewer = Viewer {
                     engine,
                     pipeline,
+                    session: session.clone(),
                     info,
                     page_index: 0,
                     zoom: initial_zoom,
@@ -100,16 +147,28 @@ impl ReaderApp {
                     error: None,
                 };
                 if viewer.info.page_count == 0 {
-                    viewer.error = Some("文档没有可显示的页面。".to_owned());
+                    viewer.record_error("document_empty_pages", "文档没有可显示的页面。");
                 } else {
-                    viewer.refresh();
+                    viewer.refresh("initial");
                 }
                 Self {
                     source_label: Arc::from(source_label),
                     state: ReaderState::Ready(Box::new(viewer)),
+                    session,
+                    export_state: LogExportState::Idle,
                 }
             }
-            Err(error) => Self::error(source_label, error.to_string()),
+            Err(error) => {
+                session.record(
+                    "engine_open",
+                    &format!(
+                        "result=failed kind={} error_kind={}",
+                        kind.as_str(),
+                        doc_error_kind(&error)
+                    ),
+                );
+                Self::error_with_log(source_label, error.to_string(), session)
+            }
         }
     }
 
@@ -117,13 +176,34 @@ impl ReaderApp {
     ///
     /// 用于动态库缺失、命令行路径缺失等发生在引擎构建前的错误。
     pub fn error(source_label: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::error_with_log(source_label, message, SessionLog::disabled())
+    }
+
+    /// 创建带会话日志的错误窗口；界面仍可直接一键导出日志。
+    pub fn error_with_log(
+        source_label: impl Into<String>,
+        message: impl Into<String>,
+        session: SessionLog,
+    ) -> Self {
         Self {
             source_label: Arc::from(source_label.into()),
             state: ReaderState::Error {
                 title: "无法打开文档".to_owned(),
                 message: message.into(),
             },
+            session,
+            export_state: LogExportState::Idle,
         }
+    }
+}
+
+fn doc_error_kind(error: &DocError) -> &'static str {
+    match error {
+        DocError::Io(_) => "io",
+        DocError::Format(_) => "format",
+        DocError::Unsupported(_) => "unsupported",
+        DocError::Encoding(_) => "encoding",
+        DocError::NotFound(_) => "not_found",
     }
 }
 
@@ -144,18 +224,24 @@ fn pipeline_config(kind: EngineKind) -> PipelineConfig {
 
 impl App for ReaderApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        let source_label = Arc::clone(&self.source_label);
-        match &mut self.state {
-            ReaderState::Ready(viewer) => ui_viewer(ui, viewer, &source_label),
+        let Self {
+            source_label,
+            state,
+            session,
+            export_state,
+        } = self;
+        let source_label = Arc::clone(source_label);
+        match state {
+            ReaderState::Ready(viewer) => ui_viewer(ui, viewer, &source_label, export_state),
             ReaderState::Error { title, message } => {
-                ui_error(ui, &source_label, title, message);
+                ui_error(ui, &source_label, title, message, session, export_state);
             }
         }
     }
 }
 
 impl Viewer {
-    fn refresh(&mut self) {
+    fn refresh(&mut self, trigger: &'static str) {
         self.page_pixels = PageSize::ZERO;
         self.tiles.clear();
         self.pending = 0;
@@ -163,7 +249,7 @@ impl Viewer {
         self.reset_scroll = false;
         self.error = None;
         let Some(epoch) = self.epoch.checked_add(1) else {
-            self.error = Some("页面视图代数已耗尽，无法继续渲染。".to_owned());
+            self.record_error("epoch_exhausted", "页面视图代数已耗尽，无法继续渲染。");
             return;
         };
         self.epoch = epoch;
@@ -172,7 +258,7 @@ impl Viewer {
         let size = self.engine.page_size(PageId(self.page_index), zoom);
         self.page_pixels = size;
         if size.width == 0 || size.height == 0 {
-            self.error = Some("页面尺寸无效，无法渲染。".to_owned());
+            self.record_error("invalid_page_size", "页面尺寸无效，无法渲染。");
             return;
         }
 
@@ -192,6 +278,19 @@ impl Viewer {
             .collect();
         self.awaiting_layout = !self.tiles.is_empty();
         self.reset_scroll = self.awaiting_layout;
+        self.session.record(
+            "page_refresh",
+            &format!(
+                "trigger={trigger} page={} pages={} zoom_percent={} width={} height={} tiles={} epoch={}",
+                self.page_index + 1,
+                self.info.page_count,
+                self.zoom.percent(),
+                size.width,
+                size.height,
+                self.tiles.len(),
+                self.epoch
+            ),
+        );
     }
 
     fn poll_results(&mut self) {
@@ -212,19 +311,27 @@ impl Viewer {
             match result.status {
                 TileRenderStatus::Ready(bitmap) => {
                     if bitmap.width != request.rect.w || bitmap.height != request.rect.h {
-                        self.record_error("引擎返回的页面位图尺寸或布局不符合契约。");
+                        self.record_error(
+                            "bitmap_dimension_mismatch",
+                            "引擎返回的页面位图尺寸或布局不符合契约。",
+                        );
                     } else if needed {
                         if let Some(bitmap) = to_fui_bitmap(bitmap) {
                             self.tiles[index].bitmap = Some(bitmap);
                         } else {
-                            self.record_error("引擎返回的页面位图尺寸或布局不符合契约。");
+                            self.record_error(
+                                "bitmap_dimension_mismatch",
+                                "引擎返回的页面位图尺寸或布局不符合契约。",
+                            );
                         }
                     }
                 }
                 TileRenderStatus::Empty => {
-                    self.record_error("引擎未返回页面位图。");
+                    self.record_error("bitmap_missing", "引擎未返回页面位图。");
                 }
-                TileRenderStatus::Failed(message) => self.record_error(message),
+                TileRenderStatus::Failed(message) => {
+                    self.record_error("engine_render_failed", message);
+                }
             }
         }
     }
@@ -238,7 +345,7 @@ impl Viewer {
         vertical: fui::ScrollMetrics,
     ) -> bool {
         let mut changed = false;
-        let mut request_error = None;
+        let mut request_error: Option<(&'static str, &'static str)> = None;
         for index in 0..self.tiles.len() {
             let request = self.tiles[index].request;
             let needed = tile_in_view(
@@ -274,34 +381,36 @@ impl Viewer {
                             changed = true;
                         }
                         _ => {
-                            request_error.get_or_insert_with(|| {
-                                "缓存中的页面位图无效，无法显示。".to_owned()
-                            });
+                            request_error.get_or_insert((
+                                "invalid_cached_bitmap",
+                                "缓存中的页面位图无效，无法显示。",
+                            ));
                         }
                     }
                 }
                 RequestState::Rejected => {
-                    request_error.get_or_insert_with(|| "页面渲染请求无效。".to_owned());
+                    request_error.get_or_insert(("request_rejected", "页面渲染请求无效。"));
                     break;
                 }
                 RequestState::Stale => {
-                    request_error.get_or_insert_with(|| "页面渲染请求已过期。".to_owned());
+                    request_error.get_or_insert(("request_stale", "页面渲染请求已过期。"));
                     break;
                 }
                 RequestState::Unavailable => {
-                    request_error.get_or_insert_with(|| "渲染管线当前不可用。".to_owned());
+                    request_error.get_or_insert(("pipeline_unavailable", "渲染管线当前不可用。"));
                     break;
                 }
             }
         }
-        if let Some(error) = request_error {
-            self.record_error(error);
+        if let Some((code, message)) = request_error {
+            self.record_error(code, message);
         }
         changed
     }
 
-    fn record_error(&mut self, message: impl Into<String>) {
+    fn record_error(&mut self, code: &'static str, message: impl Into<String>) {
         if self.error.is_none() {
+            self.session.record("render_error", &format!("stage=view code={code}"));
             self.error = Some(message.into());
         }
     }
@@ -309,21 +418,21 @@ impl Viewer {
     fn previous_page(&mut self) {
         if self.page_index > 0 {
             self.page_index -= 1;
-            self.refresh();
+            self.refresh("previous_page");
         }
     }
 
     fn next_page(&mut self) {
         if self.page_index + 1 < self.info.page_count {
             self.page_index += 1;
-            self.refresh();
+            self.refresh("next_page");
         }
     }
 
     fn first_page(&mut self) {
         if self.page_index != 0 {
             self.page_index = 0;
-            self.refresh();
+            self.refresh("first_page");
         }
     }
 
@@ -331,28 +440,32 @@ impl Viewer {
         let last = self.info.page_count.saturating_sub(1);
         if self.page_index != last {
             self.page_index = last;
-            self.refresh();
+            self.refresh("last_page");
         }
     }
 
     fn zoom_in(&mut self) {
         let next = (self.zoom.percent() + ZOOM_STEP).min(MAX_ZOOM);
         if next != self.zoom.percent() {
-            self.set_zoom(next);
+            self.set_zoom(next, "zoom_in");
         }
     }
 
     fn zoom_out(&mut self) {
         let next = self.zoom.percent().saturating_sub(ZOOM_STEP).max(MIN_ZOOM);
         if next != self.zoom.percent() {
-            self.set_zoom(next);
+            self.set_zoom(next, "zoom_out");
         }
     }
 
-    fn set_zoom(&mut self, percent: u16) {
+    fn set_zoom(&mut self, percent: u16, trigger: &'static str) {
         if let Some(zoom) = ZoomLevel::from_percent(percent) {
+            self.session.record(
+                "zoom_change",
+                &format!("zoom_percent={percent} trigger={trigger}"),
+            );
             self.zoom = zoom;
-            self.refresh();
+            self.refresh("zoom_change");
         }
     }
 
@@ -376,16 +489,52 @@ impl Viewer {
     }
 }
 
-fn ui_error(ui: &mut Ui<'_>, source_label: &str, title: &str, message: &str) {
+fn export_log(session: &SessionLog, export_state: &mut LogExportState) {
+    session.record("log_export_requested", "trigger=button");
+    *export_state = match session.export() {
+        Ok(path) => LogExportState::Exported(path),
+        Err(error) => LogExportState::Failed(format!("日志导出失败：{error}")),
+    };
+}
+
+fn ui_log_export_status(ui: &mut Ui<'_>, export_state: &LogExportState) {
+    match export_state {
+        LogExportState::Idle => {}
+        LogExportState::Exported(path) => {
+            ui.text(format_args!("日志已导出：{}", path.display()));
+        }
+        LogExportState::Failed(message) => {
+            ui.text(message);
+        }
+    }
+}
+
+fn ui_error(
+    ui: &mut Ui<'_>,
+    source_label: &str,
+    title: &str,
+    message: &str,
+    session: &SessionLog,
+    export_state: &mut LogExportState,
+) {
     ui.column().w_fill().h_fill().p(24).gap(12).children(|ui| {
         ui.heading(title);
         ui.text(format_args!("来源：{source_label}"));
         ui.text(message);
+        if ui.button("导出日志").clicked() {
+            export_log(session, export_state);
+        }
+        ui_log_export_status(ui, export_state);
         ui.text("用法：freader <PDF 文件路径>");
     });
 }
 
-fn ui_viewer(ui: &mut Ui<'_>, viewer: &mut Viewer, source_label: &str) {
+fn ui_viewer(
+    ui: &mut Ui<'_>,
+    viewer: &mut Viewer,
+    source_label: &str,
+    export_state: &mut LogExportState,
+) {
     viewer.poll_results();
     viewer.handle_keys(ui);
 
@@ -414,7 +563,11 @@ fn ui_viewer(ui: &mut Ui<'_>, viewer: &mut Viewer, source_label: &str) {
                 viewer.zoom_in();
             }
             ui.text(format_args!("缩放 {}%", viewer.zoom.percent()));
+            if ui.button("导出日志").clicked() {
+                export_log(&viewer.session, export_state);
+            }
         });
+        ui_log_export_status(ui, export_state);
 
         let title = viewer.info.title.trim();
         if title.is_empty() || title == source_label {

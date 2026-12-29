@@ -185,7 +185,7 @@ fn real_pdf_scroll_metrics() {
             panic!("真实 PDF 打开失败；基准不能统计错误窗口");
         };
         if viewer.zoom.percent() != zoom {
-            viewer.set_zoom(zoom);
+            viewer.set_zoom(zoom, "benchmark");
         }
     }
 
