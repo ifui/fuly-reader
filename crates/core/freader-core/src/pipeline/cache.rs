@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use lru::LruCache;
 
-use crate::engine::{OwnedBitmap, TileRect, TileRequest};
+use crate::engine::{SharedBitmap, TileRect, TileRequest};
 
 /// 位图缓存键，不包含 epoch：像素内容只取决于页、缩放与裁切矩形。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -43,10 +43,10 @@ pub(crate) struct CacheSnapshot {
 
 /// 在共享管线状态中保存的缓冲与计数。
 pub(crate) struct CacheState {
-    cache: LruCache<TileKey, OwnedBitmap>,
+    cache: LruCache<TileKey, SharedBitmap>,
     cache_bytes: usize,
     cache_capacity_bytes: usize,
-    pool: BTreeMap<usize, Vec<OwnedBitmap>>,
+    pool: BTreeMap<usize, Vec<SharedBitmap>>,
     pool_bytes: usize,
     pool_capacity_bytes: usize,
     inflight: HashSet<(TileKey, u64)>,
@@ -89,8 +89,8 @@ impl CacheState {
         }
     }
 
-    /// 读取缓存时返回独立的位图副本，调用方可跨线程使用。
-    pub(crate) fn cached(&mut self, key: &TileKey) -> Option<OwnedBitmap> {
+    /// 读取缓存时只增加引用计数，不清洗或复制像素。
+    pub(crate) fn cached(&mut self, key: &TileKey) -> Option<SharedBitmap> {
         self.cache.get(key).cloned()
     }
 
@@ -108,32 +108,32 @@ impl CacheState {
     }
 
     /// 取走可复用的位图：优先恰好容量，其次是不小于所需容量的最小桶。
-    pub(crate) fn acquire_buffer(&mut self, rect: &TileRect) -> Option<OwnedBitmap> {
+    pub(crate) fn acquire_buffer(&mut self, rect: &TileRect) -> Option<SharedBitmap> {
         let needed = bitmap_bytes(rect)?;
         let bucket_key = *self.pool.range(needed..).next().map(|(size, _)| size)?;
         let bucket = self.pool.get_mut(&bucket_key)?;
         let mut bitmap = bucket.pop()?;
-        self.pool_bytes -= bitmap.pixels.len();
+        self.pool_bytes -= bitmap.pixels().len();
         if bucket.is_empty() {
             self.pool.remove(&bucket_key);
         }
-        // 复用过大的缓冲时仍按请求形状渲染；OwnedBitmap 允许像素容量高于几何所需。
-        bitmap.width = rect.w;
-        bitmap.height = rect.h;
-        bitmap.stride = rect.w.checked_mul(4)?;
+        // 复用过大的缓冲时仍按请求形状渲染；SharedBitmap 允许像素容量高于几何所需。
+        if !bitmap.reshape(rect.w, rect.h, rect.w.checked_mul(4)?) {
+            return None;
+        }
         self.counters.reused_buffers += 1;
         Some(bitmap)
     }
 
     /// 插入新结果，超出缓存容量的旧项进入复用池。
-    pub(crate) fn insert_cache(&mut self, key: TileKey, bitmap: OwnedBitmap) {
-        let size = bitmap.pixels.len();
+    pub(crate) fn insert_cache(&mut self, key: TileKey, bitmap: SharedBitmap) {
+        let size = bitmap.pixels().len();
         if self.cache_capacity_bytes == 0 || size > self.cache_capacity_bytes {
             self.recycle(bitmap);
             return;
         }
         if let Some(old) = self.cache.put(key, bitmap) {
-            self.cache_bytes = self.cache_bytes.saturating_sub(old.pixels.len());
+            self.cache_bytes = self.cache_bytes.saturating_sub(old.pixels().len());
             self.recycle(old);
         }
         self.cache_bytes = self.cache_bytes.saturating_add(size);
@@ -142,13 +142,18 @@ impl CacheState {
                 self.cache_bytes = 0;
                 break;
             };
-            self.cache_bytes = self.cache_bytes.saturating_sub(old.pixels.len());
+            self.cache_bytes = self.cache_bytes.saturating_sub(old.pixels().len());
             self.recycle(old);
         }
     }
 
-    fn recycle(&mut self, bitmap: OwnedBitmap) {
-        let size = bitmap.pixels.len();
+    fn recycle(&mut self, bitmap: SharedBitmap) {
+        // 只有独占缓冲可以进入复用池：若调用方仍拿着同一 Arc 显示，
+        // 回池后 worker 无法原地重写，也不应让这份内存暂时被两个预算所有者共同持有。
+        if !bitmap.is_unique() {
+            return;
+        }
+        let size = bitmap.pixels().len();
         if self.pool_capacity_bytes == 0 || size > self.pool_capacity_bytes {
             return;
         }
@@ -163,7 +168,7 @@ impl CacheState {
                 self.pool.remove(&bucket_key);
                 continue;
             };
-            self.pool_bytes = self.pool_bytes.saturating_sub(dropped.pixels.len());
+            self.pool_bytes = self.pool_bytes.saturating_sub(dropped.pixels().len());
             if bucket.is_empty() {
                 self.pool.remove(&bucket_key);
             }

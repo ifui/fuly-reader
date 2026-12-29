@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use crate::engine::{
     Capabilities, DocEngine, DocError, DocInfo, DocSource, EngineFactory, EngineKind, OpenOpts,
-    OwnedBitmap, PageId, PageSize, TileRequest, ZoomLevel,
+    OwnedBitmap, PageId, PageSize, SharedBitmap, TileRequest, ZoomLevel,
 };
 use crate::pipeline::{TileWorker, TileWorkerFactory};
 
@@ -207,9 +207,28 @@ impl TileWorker for DemoTileWorker {
             .map(Some)
             .ok_or_else(|| DocError::Unsupported("渲染演示 worker 收到非法 tile 矩形".to_owned()))
     }
+
+    fn render_tile_shared(
+        &mut self,
+        request: &TileRequest,
+        reusable: Option<SharedBitmap>,
+    ) -> Result<Option<SharedBitmap>, DocError> {
+        if !self.engine.opened {
+            return Err(DocError::Unsupported("渲染演示 worker 尚未打开".to_owned()));
+        }
+        if request.page.0 >= DEMO_PAGE_COUNT {
+            return Err(DocError::NotFound(format!(
+                "渲染演示页 {} 不存在",
+                request.page.0
+            )));
+        }
+        render_demo_tile_shared(request, reusable)
+            .map(Some)
+            .ok_or_else(|| DocError::Unsupported("渲染演示 worker 收到非法 tile 矩形".to_owned()))
+    }
 }
 
-fn render_demo_tile(req: &TileRequest, reusable: Option<OwnedBitmap>) -> Option<OwnedBitmap> {
+fn demo_tile_geometry(req: &TileRequest) -> Option<(u32, u32, u32, usize)> {
     if req.page.0 >= DEMO_PAGE_COUNT {
         return None;
     }
@@ -228,6 +247,13 @@ fn render_demo_tile(req: &TileRequest, reusable: Option<OwnedBitmap>) -> Option<
     let row_bytes = usize::try_from(rect.w).ok()?.checked_mul(4)?;
     let required = row_bytes.checked_mul(usize::try_from(rect.h).ok()?)?;
     let stride = u32::try_from(row_bytes).ok()?;
+    Some((width, height, stride, required))
+}
+
+fn render_demo_tile(req: &TileRequest, reusable: Option<OwnedBitmap>) -> Option<OwnedBitmap> {
+    let (width, height, stride, required) = demo_tile_geometry(req)?;
+    let row_bytes = usize::try_from(stride).ok()?;
+    let rect = req.rect;
     let mut bitmap = match reusable {
         Some(mut bitmap) if bitmap.pixels.len() >= required => {
             bitmap.width = rect.w;
@@ -237,6 +263,47 @@ fn render_demo_tile(req: &TileRequest, reusable: Option<OwnedBitmap>) -> Option<
         }
         _ => OwnedBitmap::from_rgba(rect.w, rect.h, vec![0_u8; required])?,
     };
+    render_demo_pixels(
+        req,
+        width,
+        height,
+        &mut bitmap.pixels[..required],
+        row_bytes,
+    );
+    Some(bitmap)
+}
+
+fn render_demo_tile_shared(
+    req: &TileRequest,
+    reusable: Option<SharedBitmap>,
+) -> Option<SharedBitmap> {
+    let (width, height, stride, required) = demo_tile_geometry(req)?;
+    let row_bytes = usize::try_from(stride).ok()?;
+    let rect = req.rect;
+    let mut bitmap = match reusable {
+        Some(mut bitmap) if bitmap.is_unique() && bitmap.pixels().len() >= required => {
+            if bitmap.reshape(rect.w, rect.h, stride) {
+                bitmap
+            } else {
+                SharedBitmap::allocate(rect.w, rect.h)?
+            }
+        }
+        _ => SharedBitmap::allocate(rect.w, rect.h)?,
+    };
+    let pixels = bitmap.pixels_mut()?;
+    render_demo_pixels(req, width, height, &mut pixels[..required], row_bytes);
+    Some(bitmap)
+}
+
+fn render_demo_pixels(
+    req: &TileRequest,
+    width: u32,
+    height: u32,
+    pixels: &mut [u8],
+    row_bytes: usize,
+) {
+    let rect = req.rect;
+    let right = rect.x + rect.w;
 
     let page = req.page.0 as u32;
     let page_number = page + 1;
@@ -246,7 +313,6 @@ fn render_demo_tile(req: &TileRequest, reusable: Option<OwnedBitmap>) -> Option<
     let text_y = u32::from(req.zoom.percent()) * 48 / 100;
     let max_x = width.saturating_sub(1).max(1);
     let max_y = height.saturating_sub(1).max(1);
-    let pixels = &mut bitmap.pixels[..required];
     // 横向渐变只取决于 x；预计算一行可避免在逐像素循环里反复做整数除法。
     let horizontal_gradient: Vec<u8> =
         (rect.x..right).map(|x| (x.saturating_mul(255) / max_x) as u8).collect();
@@ -308,7 +374,6 @@ fn render_demo_tile(req: &TileRequest, reusable: Option<OwnedBitmap>) -> Option<
             pixels[offset + 3] = 255;
         }
     }
-    Some(bitmap)
 }
 
 fn decimal_digits(value: u32) -> ([u8; 3], usize) {

@@ -13,5 +13,6 @@ pub use pool::{
     RenderPipeline, automatic_worker_count,
 };
 pub use scheduler::{
-    RenderPriority, RequestState, TileRenderResult, TileRenderStatus, TileWorker, TileWorkerFactory,
+    RenderPriority, RequestState, SharedTileRenderResult, SharedTileRenderStatus, TileRenderResult,
+    TileRenderStatus, TileWorker, TileWorkerFactory,
 };

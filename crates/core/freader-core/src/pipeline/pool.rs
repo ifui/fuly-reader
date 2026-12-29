@@ -8,10 +8,10 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 
 use super::cache::{CacheState, TileKey, valid_tile_rect};
 use super::scheduler::{
-    PipelineShared, RenderPriority, RequestState, TileRenderResult, TileRenderStatus,
-    TileWorkerFactory, worker_loop,
+    PipelineShared, RenderPriority, RequestState, SharedTileRenderResult, SharedTileRenderStatus,
+    TileRenderResult, TileRenderStatus, TileWorkerFactory, worker_loop,
 };
-use crate::engine::{DocError, OwnedBitmap, TileRequest};
+use crate::engine::{DocError, OwnedBitmap, SharedBitmap, TileRequest};
 
 /// 默认缓存总预算：256 MiB。
 pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
@@ -93,7 +93,7 @@ pub struct RenderPipeline {
     shared: Arc<PipelineShared>,
     visible_tx: Option<Sender<TileRequest>>,
     prefetch_tx: Option<Sender<TileRequest>>,
-    results_rx: Option<Receiver<TileRenderResult>>,
+    results_rx: Option<Receiver<SharedTileRenderResult>>,
     handles: Vec<JoinHandle<()>>,
     worker_count: usize,
     memory_budget_bytes: usize,
@@ -126,8 +126,8 @@ impl RenderPipeline {
         let (prefetch_tx, prefetch_rx) = unbounded::<TileRequest>();
         // 未轮询的完成结果持有完整位图；有界队列把完成结果的数量限制在固定常数，
         // 主线程被抢占时 worker 会通过反压暂停继续渲染，不再无限囤积结果。
-        let (result_tx, results_rx) =
-            bounded::<TileRenderResult>(worker_count.min(MAX_PENDING_RESULTS));
+        let result_capacity = worker_count.min(MAX_PENDING_RESULTS);
+        let (result_tx, results_rx) = bounded::<SharedTileRenderResult>(result_capacity);
         let shared = Arc::new(PipelineShared::new(
             CacheState::new(config.memory_budget_bytes),
             result_tx,
@@ -157,7 +157,6 @@ impl RenderPipeline {
         }
         drop(visible_rx);
         drop(prefetch_rx);
-
         Ok(Self {
             shared,
             visible_tx: Some(visible_tx),
@@ -217,14 +216,21 @@ impl RenderPipeline {
         RequestState::Queued
     }
 
-    /// 读取一份缓存位图副本；不存在或缓存已淘汰时返回 `None`。
-    pub fn cached_tile(&self, request: &TileRequest) -> Option<OwnedBitmap> {
+    /// 读取共享缓存位图；只增加引用计数，不存在或已淘汰时返回 `None`。
+    pub fn cached_tile_shared(&self, request: &TileRequest) -> Option<SharedBitmap> {
         let key = TileKey::from_request(request);
         self.shared.lock_cache().cached(&key)
     }
 
-    /// 非阻塞取出一条新 epoch 的完成结果；过期结果会被丢弃并计入统计。
-    pub fn poll(&self) -> Option<TileRenderResult> {
+    /// 读取一份独立的自有缓存位图；不存在或缓存已淘汰时返回 `None`。
+    pub fn cached_tile(&self, request: &TileRequest) -> Option<OwnedBitmap> {
+        self.cached_tile_shared(request).map(|bitmap| bitmap.to_owned())
+    }
+
+    /// 非阻塞取出一条共享位图完成结果；过期结果会被丢弃并计入统计。
+    ///
+    /// 调用方持有的位图与缓存共享同一份像素，无需再为显示复制。
+    pub fn poll_shared(&self) -> Option<SharedTileRenderResult> {
         loop {
             let result = self.results_rx.as_ref()?.try_recv().ok()?;
             let key = TileKey::from_request(&result.request);
@@ -236,17 +242,33 @@ impl RenderPipeline {
                 continue;
             }
 
-            let failed = matches!(&result.status, TileRenderStatus::Failed(_));
+            let failed = matches!(&result.status, SharedTileRenderStatus::Failed(_));
             {
                 let mut state = self.shared.lock_cache();
                 state.unmark_inflight(&key, epoch);
-                if let TileRenderStatus::Ready(bitmap) = &result.status {
+                if let SharedTileRenderStatus::Ready(bitmap) = &result.status {
                     state.insert_cache(key, bitmap.clone());
                 }
                 state.note_completed(failed);
             }
             return Some(result);
         }
+    }
+
+    /// 非阻塞取出一条自有位图完成结果；过期结果会被丢弃并计入统计。
+    ///
+    /// 这是需要 [`OwnedBitmap`] 的旧调用方的兼容入口：读取 ready 结果时会复制一次像素。
+    pub fn poll(&self) -> Option<TileRenderResult> {
+        let result = self.poll_shared()?;
+        let status = match result.status {
+            SharedTileRenderStatus::Ready(bitmap) => TileRenderStatus::Ready(bitmap.into_owned()),
+            SharedTileRenderStatus::Empty => TileRenderStatus::Empty,
+            SharedTileRenderStatus::Failed(message) => TileRenderStatus::Failed(message),
+        };
+        Some(TileRenderResult {
+            request: result.request,
+            status,
+        })
     }
 
     /// 当前统计快照。

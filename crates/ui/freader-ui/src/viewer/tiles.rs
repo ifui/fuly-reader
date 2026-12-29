@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use freader_core::engine::{DocEngine, DocError, OwnedBitmap, PageSize, TileRect, TileRequest};
+use freader_core::engine::{
+    DocEngine, DocError, OwnedBitmap, PageSize, SharedBitmap, TileRect, TileRequest,
+};
 use freader_core::pipeline::{TileWorker, TileWorkerFactory};
 use fui::{Bitmap, Rect};
 
@@ -91,31 +93,46 @@ impl TileWorker for SharedEngineWorker {
     ) -> Result<Option<OwnedBitmap>, DocError> {
         Ok(self.engine.render_tile(request))
     }
+
+    fn render_tile_shared(
+        &mut self,
+        request: &TileRequest,
+        _reusable: Option<SharedBitmap>,
+    ) -> Result<Option<SharedBitmap>, DocError> {
+        // PDF 引擎输出自有位图；这里只转换成可共享的结果，后续缓存与显示不再复制。
+        Ok(self.engine.render_tile(request).and_then(SharedBitmap::from_owned))
+    }
 }
 
 /// 转成 FUI 位图。允许源位图带行尾填充，但会先按紧凑 RGBA8 行拷贝。
+#[cfg(test)]
 pub(super) fn to_fui_bitmap(bitmap: OwnedBitmap) -> Option<Bitmap> {
+    to_fui_bitmap_shared(SharedBitmap::from_owned(bitmap)?)
+}
+
+/// 把共享位图交给 FUI；紧凑 RGBA8 直接转移同一份像素，不经过第二次复制。
+pub(super) fn to_fui_bitmap_shared(bitmap: SharedBitmap) -> Option<Bitmap> {
     if !bitmap.is_valid() {
         return None;
     }
-    let width = usize::try_from(bitmap.width).ok()?;
-    let height = usize::try_from(bitmap.height).ok()?;
+    let width = usize::try_from(bitmap.width()).ok()?;
+    let height = usize::try_from(bitmap.height()).ok()?;
     let row_bytes = width.checked_mul(4)?;
     let required = row_bytes.checked_mul(height)?;
     let compact_stride = u32::try_from(row_bytes).ok()?;
-    if bitmap.stride == compact_stride && bitmap.pixels.len() == required {
-        return Bitmap::from_rgba(bitmap.width, bitmap.height, bitmap.pixels.into_vec());
+    if bitmap.stride() == compact_stride && bitmap.pixels().len() == required {
+        return Bitmap::from_rgba(bitmap.width(), bitmap.height(), bitmap.into_pixels());
     }
 
-    let stride = usize::try_from(bitmap.stride).ok()?;
+    let stride = usize::try_from(bitmap.stride()).ok()?;
     let mut packed = Vec::with_capacity(required);
+    let pixels = bitmap.pixels();
     for row in 0..height {
         let start = row.checked_mul(stride)?;
         let end = start.checked_add(row_bytes)?;
-        let pixels = bitmap.pixels.get(start..end)?;
-        packed.extend_from_slice(pixels);
+        packed.extend_from_slice(pixels.get(start..end)?);
     }
-    Bitmap::from_rgba(bitmap.width, bitmap.height, packed)
+    Bitmap::from_rgba(bitmap.width(), bitmap.height(), packed)
 }
 
 #[cfg(test)]

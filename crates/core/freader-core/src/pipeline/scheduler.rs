@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crossbeam_channel::{Receiver, Sender, select_biased};
 
 use super::cache::{CacheState, TileKey};
-use crate::engine::{DocError, OwnedBitmap, TileRequest};
+use crate::engine::{DocError, OwnedBitmap, SharedBitmap, TileRequest};
 
 /// 单个 worker 持有的独立渲染器。
 ///
@@ -22,6 +22,25 @@ pub trait TileWorker: Send {
         request: &TileRequest,
         reusable: Option<OwnedBitmap>,
     ) -> Result<Option<OwnedBitmap>, DocError>;
+
+    /// 直接产出可共享位图；`reusable` 是管线复用池中的独占缓冲。
+    ///
+    /// 能原地重写缓冲的 worker 应覆写此方法，以同时省去结果交付与缓存两份复制。
+    /// 默认实现为了兼容只实现 [`TileWorker::render_tile`] 的旧 worker，会把缓冲转为自有位图
+    /// 再调用旧方法，因此不保留共享缓冲带来的性能收益。
+    ///
+    /// # Errors
+    ///
+    /// 渲染失败时返回错误，管线会将其包装为 [`SharedTileRenderStatus::Failed`] 交付调用方。
+    fn render_tile_shared(
+        &mut self,
+        request: &TileRequest,
+        reusable: Option<SharedBitmap>,
+    ) -> Result<Option<SharedBitmap>, DocError> {
+        let owned = reusable.map(SharedBitmap::into_owned);
+        let bitmap = self.render_tile(request, owned)?;
+        Ok(bitmap.and_then(SharedBitmap::from_owned))
+    }
 }
 
 /// 为每个 worker 创建独立渲染器；同一工厂会被 `RenderPipeline::new` 调用多次。
@@ -80,15 +99,35 @@ pub struct TileRenderResult {
     pub status: TileRenderStatus,
 }
 
+/// 共享位图版本的完成状态；交付与缓存只克隆 `Arc`，不复制像素。
+#[derive(Debug)]
+pub enum SharedTileRenderStatus {
+    /// 已渲染并可共享的位图（可带少量复用容量）。
+    Ready(SharedBitmap),
+    /// worker 明确表示没有可渲染内容。
+    Empty,
+    /// worker 返回错误或非法位图。
+    Failed(String),
+}
+
+/// 管线投递的一次共享位图完成结果。
+#[derive(Debug)]
+pub struct SharedTileRenderResult {
+    /// 原始请求。
+    pub request: TileRequest,
+    /// 渲染状态。
+    pub status: SharedTileRenderStatus,
+}
+
 pub(crate) struct PipelineShared {
     pub(crate) cache: Mutex<CacheState>,
     pub(crate) epoch: AtomicU64,
     pub(crate) closing: AtomicBool,
-    pub(crate) results: Sender<TileRenderResult>,
+    pub(crate) results: Sender<SharedTileRenderResult>,
 }
 
 impl PipelineShared {
-    pub(crate) fn new(cache: CacheState, results: Sender<TileRenderResult>) -> Self {
+    pub(crate) fn new(cache: CacheState, results: Sender<SharedTileRenderResult>) -> Self {
         Self {
             cache: Mutex::new(cache),
             epoch: AtomicU64::new(0),
@@ -139,20 +178,20 @@ pub(crate) fn worker_loop(
         }
 
         let reusable = shared.lock_cache().acquire_buffer(&request.rect);
-        let status = match worker.render_tile(&request, reusable) {
+        let status = match worker.render_tile_shared(&request, reusable) {
             Ok(Some(bitmap))
-                if bitmap.width == request.rect.w
-                    && bitmap.height == request.rect.h
+                if bitmap.width() == request.rect.w
+                    && bitmap.height() == request.rect.h
                     && bitmap.is_valid() =>
             {
-                TileRenderStatus::Ready(bitmap)
+                SharedTileRenderStatus::Ready(bitmap)
             }
-            Ok(Some(_)) => TileRenderStatus::Failed(
+            Ok(Some(_)) => SharedTileRenderStatus::Failed(
                 "worker 返回的位图与请求尺寸不符或不满足 RGBA8 约束".to_owned(),
             ),
-            Ok(None) => TileRenderStatus::Empty,
-            Err(error) => TileRenderStatus::Failed(error.to_string()),
+            Ok(None) => SharedTileRenderStatus::Empty,
+            Err(error) => SharedTileRenderStatus::Failed(error.to_string()),
         };
-        let _ = shared.results.send(TileRenderResult { request, status });
+        let _ = shared.results.send(SharedTileRenderResult { request, status });
     }
 }

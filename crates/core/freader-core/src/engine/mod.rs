@@ -8,7 +8,7 @@ mod error;
 mod geometry;
 mod model;
 
-pub use bitmap::OwnedBitmap;
+pub use bitmap::{OwnedBitmap, SharedBitmap};
 pub use error::DocError;
 pub use geometry::{
     OutlineNode, PageId, PageSize, Rect, SearchHit, SpanFlags, TextSpan, TileRect, TileRequest,

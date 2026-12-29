@@ -9,7 +9,7 @@ use freader_core::engine::{
     ZoomLevel,
 };
 use freader_core::pipeline::{
-    PipelineConfig, RenderPipeline, RenderPriority, RequestState, TileRenderStatus,
+    PipelineConfig, RenderPipeline, RenderPriority, RequestState, SharedTileRenderStatus,
 };
 use fui::{App, Bitmap, Key, Options, Scrollbar, Ui};
 
@@ -21,25 +21,30 @@ mod bench;
 mod tests;
 mod tiles;
 
-use tiles::{SharedEngineWorkerFactory, plan_tiles, tile_columns, tile_in_view, to_fui_bitmap};
+use tiles::{
+    SharedEngineWorkerFactory, plan_tiles, tile_columns, tile_in_view, to_fui_bitmap_shared,
+};
 
 const ZOOM_STEP: u16 = 25;
 const MIN_ZOOM: u16 = 25;
 const MAX_ZOOM: u16 = 400;
 const RENDER_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
-/// freader 的 PDF 阅读窗口。
+/// freader 的单文档阅读窗口。
 ///
 /// 在引擎可用时显示文档页面；打开或渲染失败时在窗口内显示错误信息和来源路径，
 /// 而不是退出进程。窗口不修改源文件，所有操作均为只读。
+///
+/// 多标签工作区使用 [`ReaderWorkspace`](crate::ReaderWorkspace)；
+/// 此结构仍保留给嵌入式调用和单文档测试。
 pub struct ReaderApp {
-    source_label: Arc<str>,
-    state: ReaderState,
+    pub(crate) source_label: Arc<str>,
+    pub(crate) state: ReaderState,
     session: SessionLog,
     export_state: LogExportState,
 }
 
-enum ReaderState {
+pub(crate) enum ReaderState {
     Ready(Box<Viewer>),
     Error { title: String, message: String },
 }
@@ -51,7 +56,7 @@ enum LogExportState {
 }
 
 /// 已打开的文档视图状态。
-struct Viewer {
+pub(crate) struct Viewer {
     engine: Arc<dyn DocEngine>,
     pipeline: RenderPipeline,
     session: SessionLog,
@@ -107,56 +112,7 @@ impl ReaderApp {
                         info.size_bytes
                     ),
                 );
-                let engine: Arc<dyn DocEngine> = Arc::from(engine);
-                let factory = SharedEngineWorkerFactory::new(Arc::clone(&engine));
-                let pipeline =
-                    match RenderPipeline::new(pipeline_config(engine.kind()), Arc::new(factory)) {
-                        Ok(pipeline) => {
-                            session.record(
-                                "render_pipeline",
-                                &format!("result=ok workers={}", pipeline.worker_count()),
-                            );
-                            pipeline
-                        }
-                        Err(error) => {
-                            session.record("render_pipeline", "result=failed");
-                            return Self::error_with_log(
-                                source_label,
-                                format!("无法启动渲染管线：{error}"),
-                                session,
-                            );
-                        }
-                    };
-                let Some(initial_zoom) = ZoomLevel::from_percent(ZoomLevel::DEFAULT_PERCENT) else {
-                    session.record("render_error", "stage=document code=invalid_default_zoom");
-                    return Self::error_with_log(source_label, "默认缩放值超出支持范围。", session);
-                };
-                let mut viewer = Viewer {
-                    engine,
-                    pipeline,
-                    session: session.clone(),
-                    info,
-                    page_index: 0,
-                    zoom: initial_zoom,
-                    page_pixels: PageSize::ZERO,
-                    tiles: Vec::new(),
-                    pending: 0,
-                    epoch: 0,
-                    awaiting_layout: false,
-                    reset_scroll: false,
-                    error: None,
-                };
-                if viewer.info.page_count == 0 {
-                    viewer.record_error("document_empty_pages", "文档没有可显示的页面。");
-                } else {
-                    viewer.refresh("initial");
-                }
-                Self {
-                    source_label: Arc::from(source_label),
-                    state: ReaderState::Ready(Box::new(viewer)),
-                    session,
-                    export_state: LogExportState::Idle,
-                }
+                Self::from_prepared_with_log(engine, info, source, session)
             }
             Err(error) => {
                 session.record(
@@ -169,6 +125,69 @@ impl ReaderApp {
                 );
                 Self::error_with_log(source_label, error.to_string(), session)
             }
+        }
+    }
+
+    /// 用后台线程已经打开并校验完成的引擎创建单文档视图。
+    ///
+    /// 打开动作留在后台线程可避免文件 I/O 和解析占用 UI 线程；管线本身仍需在
+    /// UI 线程创建，以便其渲染结果与实际控件在同一生命周期内。
+    pub(crate) fn from_prepared_with_log(
+        engine: Box<dyn DocEngine>,
+        info: DocInfo,
+        source: &Path,
+        session: SessionLog,
+    ) -> Self {
+        let source_label = source.display().to_string();
+        let engine: Arc<dyn DocEngine> = Arc::from(engine);
+        let factory = SharedEngineWorkerFactory::new(Arc::clone(&engine));
+        let pipeline = match RenderPipeline::new(pipeline_config(engine.kind()), Arc::new(factory))
+        {
+            Ok(pipeline) => {
+                session.record(
+                    "render_pipeline",
+                    &format!("result=ok workers={}", pipeline.worker_count()),
+                );
+                pipeline
+            }
+            Err(error) => {
+                session.record("render_pipeline", "result=failed");
+                return Self::error_with_log(
+                    source_label,
+                    format!("无法启动渲染管线：{error}"),
+                    session,
+                );
+            }
+        };
+        let Some(initial_zoom) = ZoomLevel::from_percent(ZoomLevel::DEFAULT_PERCENT) else {
+            session.record("render_error", "stage=document code=invalid_default_zoom");
+            return Self::error_with_log(source_label, "默认缩放值超出支持范围。", session);
+        };
+        let mut viewer = Viewer {
+            engine,
+            pipeline,
+            session: session.clone(),
+            info,
+            page_index: 0,
+            zoom: initial_zoom,
+            page_pixels: PageSize::ZERO,
+            tiles: Vec::new(),
+            pending: 0,
+            epoch: 0,
+            awaiting_layout: false,
+            reset_scroll: false,
+            error: None,
+        };
+        if viewer.info.page_count == 0 {
+            viewer.record_error("document_empty_pages", "文档没有可显示的页面。");
+        } else {
+            viewer.refresh("initial");
+        }
+        Self {
+            source_label: Arc::from(source_label),
+            state: ReaderState::Ready(Box::new(viewer)),
+            session,
+            export_state: LogExportState::Idle,
         }
     }
 
@@ -195,9 +214,68 @@ impl ReaderApp {
             export_state: LogExportState::Idle,
         }
     }
+
+    /// 工作区渲染当前标签的文档内容；旧单文档窗口仍可使用 [`App::ui`]。
+    pub(crate) fn ui_document(&mut self, ui: &mut Ui<'_>) {
+        if let ReaderState::Ready(viewer) = &mut self.state {
+            viewer.poll_results();
+            ui_viewer_document(ui, viewer, &self.source_label);
+        }
+    }
+
+    /// 左侧导航栏展示的只读状态快照。
+    pub(crate) fn status(&self) -> Option<DocumentStatus> {
+        let ReaderState::Ready(viewer) = &self.state else {
+            return None;
+        };
+        Some(DocumentStatus {
+            page: viewer.page_index + 1,
+            page_count: viewer.info.page_count,
+            zoom_percent: viewer.zoom.percent(),
+            rendering: viewer.pending > 0
+                || viewer.awaiting_layout
+                || viewer.tiles.iter().any(|tile| tile.needed && tile.bitmap.is_none()),
+            render_error: viewer.error.clone(),
+        })
+    }
+
+    /// 执行左侧导航栏的文档操作。`false` 表示当前标签没有可用文档。
+    pub(crate) fn perform(&mut self, action: ReaderAction) -> bool {
+        let ReaderState::Ready(viewer) = &mut self.state else {
+            return false;
+        };
+        match action {
+            ReaderAction::Previous => viewer.previous_page(),
+            ReaderAction::Next => viewer.next_page(),
+            ReaderAction::First => viewer.first_page(),
+            ReaderAction::Last => viewer.last_page(),
+            ReaderAction::ZoomIn => viewer.zoom_in(),
+            ReaderAction::ZoomOut => viewer.zoom_out(),
+        }
+        true
+    }
 }
 
-fn doc_error_kind(error: &DocError) -> &'static str {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ReaderAction {
+    Previous,
+    Next,
+    First,
+    Last,
+    ZoomIn,
+    ZoomOut,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DocumentStatus {
+    pub(crate) page: usize,
+    pub(crate) page_count: usize,
+    pub(crate) zoom_percent: u16,
+    pub(crate) rendering: bool,
+    pub(crate) render_error: Option<String>,
+}
+
+pub(crate) fn doc_error_kind(error: &DocError) -> &'static str {
     match error {
         DocError::Io(_) => "io",
         DocError::Format(_) => "format",
@@ -294,7 +372,7 @@ impl Viewer {
     }
 
     fn poll_results(&mut self) {
-        while let Some(result) = self.pipeline.poll() {
+        while let Some(result) = self.pipeline.poll_shared() {
             let request = result.request;
             if request.epoch != self.epoch {
                 continue;
@@ -309,14 +387,14 @@ impl Viewer {
             let needed = self.tiles[index].needed;
             self.pending = self.pending.saturating_sub(1);
             match result.status {
-                TileRenderStatus::Ready(bitmap) => {
-                    if bitmap.width != request.rect.w || bitmap.height != request.rect.h {
+                SharedTileRenderStatus::Ready(bitmap) => {
+                    if bitmap.width() != request.rect.w || bitmap.height() != request.rect.h {
                         self.record_error(
                             "bitmap_dimension_mismatch",
                             "引擎返回的页面位图尺寸或布局不符合契约。",
                         );
                     } else if needed {
-                        if let Some(bitmap) = to_fui_bitmap(bitmap) {
+                        if let Some(bitmap) = to_fui_bitmap_shared(bitmap) {
                             self.tiles[index].bitmap = Some(bitmap);
                         } else {
                             self.record_error(
@@ -326,10 +404,10 @@ impl Viewer {
                         }
                     }
                 }
-                TileRenderStatus::Empty => {
+                SharedTileRenderStatus::Empty => {
                     self.record_error("bitmap_missing", "引擎未返回页面位图。");
                 }
-                TileRenderStatus::Failed(message) => {
+                SharedTileRenderStatus::Failed(message) => {
                     self.record_error("engine_render_failed", message);
                 }
             }
@@ -374,8 +452,8 @@ impl Viewer {
                     self.pending += 1;
                 }
                 RequestState::Cached => {
-                    let bitmap = self.pipeline.cached_tile(&request);
-                    match bitmap.and_then(to_fui_bitmap) {
+                    let bitmap = self.pipeline.cached_tile_shared(&request);
+                    match bitmap.and_then(to_fui_bitmap_shared) {
                         Some(bitmap) if bitmap.size() == (request.rect.w, request.rect.h) => {
                             self.tiles[index].bitmap = Some(bitmap);
                             changed = true;
@@ -538,7 +616,6 @@ fn ui_viewer(
     viewer.poll_results();
     viewer.handle_keys(ui);
 
-    let mut redraw = false;
     ui.column().w_fill().h_fill().p(16).gap(10).children(|ui| {
         ui.row().w_fill().gap(8).children(|ui| {
             if ui.button("上一页").disabled(viewer.page_index == 0).clicked() {
@@ -568,7 +645,16 @@ fn ui_viewer(
             }
         });
         ui_log_export_status(ui, export_state);
+        ui_viewer_document(ui, viewer, source_label);
+    });
+}
 
+/// 只绘制当前文档的元信息、状态和页面视口，不包含旧版工具栏。
+///
+/// 工作区把导航操作放在左侧栏，因此直接复用这一部分，避免复制页面渲染路径。
+pub(crate) fn ui_viewer_document(ui: &mut Ui<'_>, viewer: &mut Viewer, source_label: &str) {
+    let mut redraw = false;
+    ui.column().w_fill().h_fill().gap(8).children(|ui| {
         let title = viewer.info.title.trim();
         if title.is_empty() || title == source_label {
             ui.text(format_args!(
