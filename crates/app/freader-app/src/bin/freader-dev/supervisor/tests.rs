@@ -2,10 +2,6 @@ use super::*;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 fn fast_timing() -> Timing {
     Timing {
@@ -21,12 +17,7 @@ struct Workspace {
 
 impl Workspace {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "freader-dev-supervisor-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = crate::process::test_directory("supervisor");
         let source = root.join("crates/app/freader-app/src/main.rs");
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();

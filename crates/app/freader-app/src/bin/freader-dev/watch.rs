@@ -138,20 +138,12 @@ fn add_file(path: &Path, files: &mut Snapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
     struct TestDir(PathBuf);
 
     impl TestDir {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "freader-dev-watch-{}-{}",
-                std::process::id(),
-                NEXT_ID.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&path).unwrap();
+            let path = crate::process::test_directory("watch");
             Self(path)
         }
 

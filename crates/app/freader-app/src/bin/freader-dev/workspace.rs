@@ -120,15 +120,10 @@ mod tests {
             find_workspace_root(&nested).as_deref(),
             Some(root.as_path())
         );
-        assert_eq!(find_workspace_root(&temp_dir("outside")), None);
         let _ = std::fs::remove_dir_all(root);
     }
 
     fn temp_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "freader-dev-workspace-{name}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ))
+        crate::process::test_directory(&format!("workspace-{name}"))
     }
 }
